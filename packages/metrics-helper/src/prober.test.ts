@@ -176,7 +176,7 @@ test('actively probes nodes whose mihomo history is stale', async () => {
   storage.close()
 })
 
-test('keeps policy groups observer-only when their mihomo history is stale', async () => {
+test('keeps Smart history observer-only and skips standalone Fallback history', async () => {
   const nowMs = Date.now()
   const staleHistoryTime = new Date(nowMs - 10 * 60_000).toISOString()
   const requestedDelayNodes: string[] = []
@@ -192,6 +192,12 @@ test('keeps policy groups observer-only when their mihomo history is stale', asy
             all: ['HK-Smart', 'HK-Manual'],
             now: 'HK-Smart',
             history: [{ time: staleHistoryTime, delay: 88 }],
+          },
+          'HK-Smart': {
+            name: 'HK-Smart',
+            type: 'Smart',
+            all: ['HK-01'],
+            history: [{ time: staleHistoryTime, delay: 91 }],
           },
         },
       })
@@ -222,8 +228,9 @@ test('keeps policy groups observer-only when their mihomo history is stale', asy
   const metrics = storage.getNodeMetrics(24 * 60 * 60, nowMs + 1000)
 
   assert.deepEqual(requestedDelayNodes, [])
-  assert.equal(metrics['HK-Smart-Fallback'].sampleCount, 1)
-  assert.equal(metrics['HK-Smart-Fallback'].lastDelay, 88)
+  assert.equal(metrics['HK-Smart-Fallback'], undefined)
+  assert.equal(metrics['HK-Smart'].sampleCount, 1)
+  assert.equal(metrics['HK-Smart'].lastDelay, 91)
 
   storage.close()
 })

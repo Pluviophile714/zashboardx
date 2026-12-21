@@ -110,6 +110,7 @@ import {
   type DesktopLatencyDetailsPlacement,
 } from '@/helper/latencyDetailsViewport'
 import { getLatencySampleIndexAtPointer } from '@/helper/latencySampleSelection'
+import { getProxyMetricsCandidateNames } from '@/helper/proxyMetricsCandidates'
 import { getProxyMetricsFreshness } from '@/helper/proxyMetricsFreshness'
 import { getProxyMetricsSampleIdentity } from '@/helper/proxyMetricsRecentSamples'
 import { checkTruncation, useTooltip } from '@/helper/tooltip'
@@ -485,20 +486,7 @@ const getSharedMetricsNote = (metrics: (typeof proxyMetricsMap.value)[string]) =
 }
 
 const getSharedMetricsResolution = () => {
-  const names: string[] = []
-  const addName = (name?: string) => {
-    if (name && !names.includes(name)) {
-      names.push(name)
-    }
-  }
-  const resolvedName = getNowProxyNodeName(props.name)
-  const smartOutbound = getSmartOutbound(resolvedName || props.name) || getSmartOutbound(props.name)
-
-  addName(props.name)
-  addName(smartOutbound)
-  addName(resolvedName !== props.name ? resolvedName : '')
-
-  for (const name of names) {
+  for (const name of getMetricsCandidateNames()) {
     const metrics = proxyMetricsMap.value[name]
 
     if (metrics) {
@@ -514,24 +502,14 @@ const getSharedMetricsResolution = () => {
 }
 
 const getMetricsCandidateNames = () => {
-  const names: string[] = []
-  const addName = (name?: string) => {
-    if (name && !names.includes(name)) {
-      names.push(name)
-    }
-  }
   const resolvedName = getNowProxyNodeName(props.name)
   const smartOutbound = getSmartOutbound(resolvedName || props.name) || getSmartOutbound(props.name)
 
-  addName(props.name)
-  addName(smartOutbound)
-  addName(resolvedName !== props.name ? resolvedName : '')
-
-  return names
+  return getProxyMetricsCandidateNames(proxyMap.value, props.name, smartOutbound, resolvedName)
 }
 
 const getR5sLatencySampleSourceName = () =>
-  getSharedMetricsResolution()?.sourceName ?? getMetricsCandidateNames()[0] ?? props.name
+  getSharedMetricsResolution()?.sourceName ?? getMetricsCandidateNames()[0] ?? ''
 
 const getR5sLatencySamples = () => {
   const sourceName = getR5sLatencySampleSourceName()
@@ -1077,6 +1055,8 @@ const restartLatencyBucketDrilldownResetTimer = () => {
 }
 
 const refreshLatencyDetailsTimeline = (sourceName: string, window: ProxyMetricsTimelineWindow) => {
+  if (!sourceName) return Promise.resolve(null)
+
   const timelineCacheKey = getProxyMetricsTimelineCacheKey(sourceName, window)
   const requestGeneration = (latencyTimelineRequestGeneration += 1)
   const request =

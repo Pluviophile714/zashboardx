@@ -539,3 +539,31 @@ like live data even while the in-memory aggregation was still being built.
 - `git diff --check` passed.
 
 **Release:** Not committed, pushed, or deployed yet.
+
+## 2026-12-21 - Reduce Metrics SQLite I/O without migrating data
+
+**Status:** Local change only. No R5S database writes, migration, or deployment.
+
+- Retention uses the existing Rollup index with the bucket resolution as its
+  leading key. Smart deduplication uses an indexed range for the same second.
+- Each worker phase commits its raw samples and affected Rollup buckets together.
+  The finish phase prunes before refreshing retained buckets. Incremental refresh
+  reads each bucket's samples once; summary aggregation stays in SQLite and no
+  longer looks up the last successful delay with a per-node subquery.
+- Reuse prepared statements and avoid rewriting unchanged node metadata for ten
+  minutes. Keep SQLite in WAL mode with a larger page cache, a 4,000-page
+  checkpoint threshold, and NORMAL synchronous mode on writes. An abrupt power
+  loss can lose recent commits in NORMAL mode. Leave temporary storage at the
+  default to avoid forcing large rebuilds or cold queries into RAM.
+- Ordinary group cards use metrics from the resolved node instead of historical
+  group-name rows. Smart retains its own metrics; legacy rows remain in storage
+  until normal retention. Independent ordinary group latency tests still run but
+  no longer post a separate group series to Metrics.
+- Preserve 30-second collection, the 7-day retention policy and all Rollup
+  resolutions, API fields, SSE, the complete 1h raw chart, longer charts, and
+  bucket drilldown. Do not run VACUUM, rebuild the database, or change its schema.
+
+**Verification:** Metrics Helper 88 tests and frontend helper 155 tests passed;
+type check and production build passed. Includes indexed query plans, Rollup
+parity with a full rebuild, batch rollback, and policy-group source selection.
+R5S CPU, disk I/O, and the live chart behavior still need deployment-side checks.

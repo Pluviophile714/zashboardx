@@ -221,7 +221,7 @@ test('maps provider proxy history to nodes missing from top-level proxies', asyn
   ])
 })
 
-test('keeps selected group history as group metrics as well as leaf metrics', async () => {
+test('does not discover ordinary groups with history as standalone metrics nodes', async () => {
   const fetchMock: typeof fetch = async () =>
     jsonResponse({
       proxies: {
@@ -235,6 +235,16 @@ test('keeps selected group history as group metrics as well as leaf metrics', as
             { time: '2026-07-06T03:05:00.000Z', delay: 0 },
           ],
         },
+        Auto: {
+          type: 'URLTest',
+          all: ['HK-01'],
+          history: [{ time: '2026-07-06T03:00:00.000Z', delay: 60 }],
+        },
+        Backup: {
+          type: 'Fallback',
+          all: ['HK-01'],
+          history: [{ time: '2026-07-06T03:00:00.000Z', delay: 61 }],
+        },
       },
     })
   const client = new MihomoClient({
@@ -244,29 +254,13 @@ test('keeps selected group history as group metrics as well as leaf metrics', as
   })
 
   const nodes = await client.discoverProxyNodes('https://www.gstatic.com/generate_204')
-  const group = nodes.find((node) => node.name === 'Manual')
   const leaf = nodes.find((node) => node.name === 'HK-01')
 
-  assert.equal(group?.type, 'Selector')
-  assert.equal(group?.probeable, false)
+  assert.deepEqual(
+    nodes.map((node) => node.name),
+    ['HK-01'],
+  )
   assert.equal(leaf?.type, null)
-  assert.deepEqual(group?.historySamples, [
-    {
-      nodeName: 'Manual',
-      testUrl: 'https://www.gstatic.com/generate_204',
-      timestamp: '2026-07-06T03:00:00.000Z',
-      delay: 58,
-      success: true,
-    },
-    {
-      nodeName: 'Manual',
-      testUrl: 'https://www.gstatic.com/generate_204',
-      timestamp: '2026-07-06T03:05:00.000Z',
-      delay: null,
-      success: false,
-      errorType: 'history_failed',
-    },
-  ])
   assert.deepEqual(leaf?.historySamples, [
     {
       nodeName: 'HK-01',

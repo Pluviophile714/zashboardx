@@ -56,22 +56,18 @@ parentPort?.on('message', (message: WorkerRequest) => {
             }
           }
 
+          if (node.probeable === false) continue
+
           const latestSampleAt = storage.getLatestSampleTimestamp(node.name)
 
-          if (
-            node.probeable !== false &&
-            (latestSampleAt === null || message.nowMs - latestSampleAt > message.staleMs)
-          ) {
+          if (latestSampleAt === null || message.nowMs - latestSampleAt > message.staleMs) {
             names.push(node.name)
           }
         }
 
+        storage.refreshMetricsRollupBuckets(changedTimestamps)
         return names
       })
-
-      for (const [nodeName, timestamps] of changedTimestamps) {
-        storage.refreshMetricsRollupBuckets(nodeName, timestamps)
-      }
 
       respond({ id: message.id, ok: true, value: fallbackNames })
       return
@@ -95,10 +91,11 @@ parentPort?.on('message', (message: WorkerRequest) => {
       }
 
       storage.prune(message.retentionDays, message.nowMs)
+      storage.refreshMetricsRollupBuckets(
+        changedTimestamps,
+        message.nowMs - message.retentionDays * 24 * 60 * 60 * 1000,
+      )
     })
-    for (const [nodeName, timestamps] of changedTimestamps) {
-      storage.refreshMetricsRollupBuckets(nodeName, timestamps)
-    }
     respond({ id: message.id, ok: true, value: null })
   } catch (error) {
     respond({

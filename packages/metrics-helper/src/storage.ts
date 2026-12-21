@@ -1,6 +1,6 @@
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { DatabaseSync } from 'node:sqlite'
+import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import type {
   NodeMetrics,
   ProbeSample,
@@ -13,6 +13,20 @@ import type {
 const FALLBACK_ROUND_WINDOW_MS = 2_000
 const ROLLUP_BUCKET_SECONDS = [60, 300, 900] as const
 const ROLLUP_READY_METADATA_KEY = 'metrics_rollup_ready'
+const NODE_SEEN_REFRESH_MS = 10 * 60 * 1000
+
+export const PRUNE_ROLLUP_BUCKETS_SQL = `
+  DELETE FROM metrics_rollup_buckets
+  WHERE bucket_seconds IN (${ROLLUP_BUCKET_SECONDS.map(() => '?').join(', ')}) AND bucket_start < ?
+`
+
+export const FIND_SMART_ROUND_SQL = `
+  SELECT id, timestamp
+  FROM probe_samples
+  WHERE node_name = ? AND test_url = ? AND timestamp >= ? AND timestamp < ?
+  ORDER BY timestamp DESC, id DESC
+  LIMIT 1
+`
 
 type NodeMetricsRow = {
   node_name: string
@@ -165,6 +179,7 @@ type MetricsStorageInitOptions = {
 
 export class MetricsStorage {
   readonly #databasePath: string
+  readonly #statements = new Map<string, StatementSync>()
   #database?: DatabaseSync
 
   constructor(databasePath: string) {
@@ -177,6 +192,8 @@ export class MetricsStorage {
     }
 
     this.#database = new DatabaseSync(this.#databasePath)
+    // Leave temp_store at its default so full history rebuilds can spill to disk.
+    this.#database.exec('PRAGMA cache_size = -16000;')
 
     if (options.readonly) {
       this.#database.exec('PRAGMA query_only = ON;')
@@ -185,6 +202,8 @@ export class MetricsStorage {
 
     this.#database.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA wal_autocheckpoint = 4000;
       CREATE TABLE IF NOT EXISTS nodes (
         node_name TEXT PRIMARY KEY,
         type TEXT,
@@ -232,9 +251,9 @@ export class MetricsStorage {
     `)
 
     const rollupColumns = new Set(
-      (
-        this.#db.prepare('PRAGMA table_info(metrics_rollup_buckets)').all() as { name: string }[]
-      ).map((column) => column.name),
+      (this.#prepare('PRAGMA table_info(metrics_rollup_buckets)').all() as { name: string }[]).map(
+        (column) => column.name,
+      ),
     )
     const rollupColumnMigrations = [
       ['last_success_at', 'TEXT'],
@@ -251,88 +270,87 @@ export class MetricsStorage {
     }
 
     if (rollupSchemaChanged) {
-      this.#db
-        .prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)')
-        .run(ROLLUP_READY_METADATA_KEY, '0')
+      this.#prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+        ROLLUP_READY_METADATA_KEY,
+        '0',
+      )
     }
 
-    const schemaVersionRow = this.#database
-      .prepare('SELECT value FROM metadata WHERE key = ?')
-      .get('schema_version') as { value: string } | undefined
+    const schemaVersionRow = this.#prepare('SELECT value FROM metadata WHERE key = ?').get(
+      'schema_version',
+    ) as { value: string } | undefined
     const schemaVersion = Number(schemaVersionRow?.value ?? 0)
 
     if (!Number.isFinite(schemaVersion) || schemaVersion < 2) {
       this.#removeLegacyFallbackRoundDuplicates()
     }
 
-    this.#database
-      .prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)')
-      .run('schema_version', '2')
+    this.#prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+      'schema_version',
+      '2',
+    )
   }
 
-  recordNode(nodeName: string, type: string | null) {
-    const now = new Date().toISOString()
+  recordNode(nodeName: string, type: string | null, nowMs = Date.now()) {
+    const now = new Date(nowMs).toISOString()
+    const refreshBefore = new Date(nowMs - NODE_SEEN_REFRESH_MS).toISOString()
 
-    this.#db
-      .prepare(
-        `
+    this.#prepare(
+      `
         INSERT INTO nodes (node_name, type, first_seen, last_seen)
         VALUES (?, ?, ?, ?)
         ON CONFLICT(node_name) DO UPDATE SET
           type = COALESCE(excluded.type, nodes.type),
           last_seen = excluded.last_seen
+        WHERE nodes.last_seen <= ? OR (excluded.type IS NOT NULL AND excluded.type IS NOT nodes.type)
       `,
-      )
-      .run(nodeName, type, now, now)
+    ).run(nodeName, type, now, now, refreshBefore)
   }
 
   insertProbeSample(sample: ProbeSample, options: { collapseFallbackRound?: boolean } = {}) {
-    this.recordNode(sample.nodeName, null)
+    const nowMs = Date.now()
+    const node = this.#prepare('SELECT type, last_seen FROM nodes WHERE node_name = ?').get(
+      sample.nodeName,
+    ) as { type: string | null; last_seen: string } | undefined
 
-    const node = this.#db
-      .prepare('SELECT type FROM nodes WHERE node_name = ?')
-      .get(sample.nodeName) as { type: string | null }
-    const normalizedType = node.type?.replace(/[\s-]/g, '').toLowerCase()
+    if (!node || nowMs - Date.parse(node.last_seen) >= NODE_SEEN_REFRESH_MS) {
+      this.recordNode(sample.nodeName, null, nowMs)
+    }
+
+    const normalizedType = node?.type?.replace(/[\s-]/g, '').toLowerCase()
     const isSmart = normalizedType === 'smart'
     const isFallback = normalizedType === 'fallback'
 
     if (isSmart) {
-      const timestampSecond = sample.timestamp.slice(0, 19)
-      const existingRound = this.#db
-        .prepare(
-          `
-          SELECT id, timestamp
-          FROM probe_samples
-          WHERE node_name = ?
-            AND test_url = ?
-            AND substr(timestamp, 1, 19) = ?
-          ORDER BY timestamp DESC, id DESC
-          LIMIT 1
-        `,
-        )
-        .get(sample.nodeName, sample.testUrl, timestampSecond) as
-        { id: number; timestamp: string } | undefined
+      const secondStart = sample.timestamp.slice(0, 19)
+      const secondStartMs = Date.parse(`${secondStart}Z`)
+      const existingRound = Number.isFinite(secondStartMs)
+        ? (this.#prepare(FIND_SMART_ROUND_SQL).get(
+            sample.nodeName,
+            sample.testUrl,
+            secondStart,
+            new Date(secondStartMs + 1000).toISOString().slice(0, 19),
+          ) as { id: number; timestamp: string } | undefined)
+        : undefined
 
       if (existingRound) {
         if (sample.timestamp <= existingRound.timestamp) {
           return false
         }
 
-        this.#db
-          .prepare(
-            `
+        this.#prepare(
+          `
             UPDATE probe_samples
             SET timestamp = ?, delay = ?, success = ?, error_type = ?
             WHERE id = ?
           `,
-          )
-          .run(
-            sample.timestamp,
-            sample.delay,
-            sample.success ? 1 : 0,
-            sample.errorType ?? null,
-            existingRound.id,
-          )
+        ).run(
+          sample.timestamp,
+          sample.delay,
+          sample.success ? 1 : 0,
+          sample.errorType ?? null,
+          existingRound.id,
+        )
 
         return true
       }
@@ -340,9 +358,8 @@ export class MetricsStorage {
 
     if (isFallback && options.collapseFallbackRound) {
       const timestampMs = Date.parse(sample.timestamp)
-      const existingRound = this.#db
-        .prepare(
-          `
+      const existingRound = this.#prepare(
+        `
           SELECT id, timestamp
           FROM probe_samples
           WHERE node_name = ?
@@ -352,57 +369,51 @@ export class MetricsStorage {
           ORDER BY timestamp DESC, id DESC
           LIMIT 1
         `,
-        )
-        .get(
-          sample.nodeName,
-          sample.testUrl,
-          new Date(timestampMs - FALLBACK_ROUND_WINDOW_MS).toISOString(),
-          new Date(timestampMs + FALLBACK_ROUND_WINDOW_MS).toISOString(),
-        ) as { id: number; timestamp: string } | undefined
+      ).get(
+        sample.nodeName,
+        sample.testUrl,
+        new Date(timestampMs - FALLBACK_ROUND_WINDOW_MS).toISOString(),
+        new Date(timestampMs + FALLBACK_ROUND_WINDOW_MS).toISOString(),
+      ) as { id: number; timestamp: string } | undefined
 
       if (existingRound) {
         if (sample.timestamp <= existingRound.timestamp) {
           return false
         }
 
-        this.#db
-          .prepare(
-            `
+        this.#prepare(
+          `
             UPDATE probe_samples
             SET timestamp = ?, delay = ?, success = ?, error_type = ?
             WHERE id = ?
           `,
-          )
-          .run(
-            sample.timestamp,
-            sample.delay,
-            sample.success ? 1 : 0,
-            sample.errorType ?? null,
-            existingRound.id,
-          )
+        ).run(
+          sample.timestamp,
+          sample.delay,
+          sample.success ? 1 : 0,
+          sample.errorType ?? null,
+          existingRound.id,
+        )
 
         return true
       }
     }
 
-    const existing = this.#db
-      .prepare(
-        `
+    const existing = this.#prepare(
+      `
         SELECT 1
         FROM probe_samples
         WHERE node_name = ? AND test_url = ? AND timestamp = ?
         LIMIT 1
       `,
-      )
-      .get(sample.nodeName, sample.testUrl, sample.timestamp)
+    ).get(sample.nodeName, sample.testUrl, sample.timestamp)
 
     if (existing) {
       return false
     }
 
-    this.#db
-      .prepare(
-        `
+    this.#prepare(
+      `
         INSERT INTO probe_samples (
           node_name,
           test_url,
@@ -413,15 +424,14 @@ export class MetricsStorage {
         )
         VALUES (?, ?, ?, ?, ?, ?)
       `,
-      )
-      .run(
-        sample.nodeName,
-        sample.testUrl,
-        sample.timestamp,
-        sample.delay,
-        sample.success ? 1 : 0,
-        sample.errorType ?? null,
-      )
+    ).run(
+      sample.nodeName,
+      sample.testUrl,
+      sample.timestamp,
+      sample.delay,
+      sample.success ? 1 : 0,
+      sample.errorType ?? null,
+    )
 
     return true
   }
@@ -499,9 +509,8 @@ export class MetricsStorage {
     const windowStartMs = normalizedNowMs - windowSeconds * 1000
     const windowStart = new Date(windowStartMs).toISOString()
     const now = new Date(normalizedNowMs).toISOString()
-    const rows = this.#db
-      .prepare(
-        `
+    const rows = this.#prepare(
+      `
         WITH bucketed AS (
           SELECT
             MIN(
@@ -561,15 +570,14 @@ export class MetricsStorage {
         LEFT JOIN jitter_by_bucket USING (bucket_index)
         ORDER BY aggregated.bucket_index ASC
       `,
-      )
-      .all(
-        bucketCount - 1,
-        Math.floor(windowStartMs / 1000),
-        bucketSeconds,
-        nodeName,
-        windowStart,
-        now,
-      ) as ProbeTimelineRow[]
+    ).all(
+      bucketCount - 1,
+      Math.floor(windowStartMs / 1000),
+      bucketSeconds,
+      nodeName,
+      windowStart,
+      now,
+    ) as ProbeTimelineRow[]
     const rowsByBucket = new Map(rows.map((row) => [Number(row.bucket_index), row]))
 
     return Array.from({ length: bucketCount }, (_, bucketIndex) => {
@@ -590,23 +598,21 @@ export class MetricsStorage {
   }
 
   getMetricsRollupState() {
-    const row = this.#db
-      .prepare('SELECT value FROM metadata WHERE key = ?')
-      .get(ROLLUP_READY_METADATA_KEY) as { value: string } | undefined
+    const row = this.#prepare('SELECT value FROM metadata WHERE key = ?').get(
+      ROLLUP_READY_METADATA_KEY,
+    ) as { value: string } | undefined
 
     return { ready: row?.value === '1' }
   }
 
   getMetricsRollupBucketCount(nodeName: string, bucketSeconds: number) {
-    const row = this.#db
-      .prepare(
-        `
+    const row = this.#prepare(
+      `
         SELECT COUNT(*) AS count
         FROM metrics_rollup_buckets
         WHERE node_name = ? AND bucket_seconds = ?
       `,
-      )
-      .get(nodeName, bucketSeconds) as { count: number }
+    ).get(nodeName, bucketSeconds) as { count: number }
 
     return Number(row.count)
   }
@@ -617,14 +623,14 @@ export class MetricsStorage {
 
     this.transaction(() => {
       this.#db.exec('DELETE FROM metrics_rollup_buckets')
-      this.#database
-        ?.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)')
-        .run(ROLLUP_READY_METADATA_KEY, '0')
+      this.#prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+        ROLLUP_READY_METADATA_KEY,
+        '0',
+      )
 
       for (const bucketSeconds of ROLLUP_BUCKET_SECONDS) {
-        this.#db
-          .prepare(
-            `
+        this.#prepare(
+          `
             WITH bucketed AS (
               SELECT
                 node_name,
@@ -712,12 +718,10 @@ export class MetricsStorage {
             FROM aggregated
             LEFT JOIN latest_success USING (node_name, bucket_start)
           `,
-          )
-          .run(bucketSeconds, bucketSeconds, cutoff, now, bucketSeconds)
+        ).run(bucketSeconds, bucketSeconds, cutoff, now, bucketSeconds)
 
-        this.#db
-          .prepare(
-            `
+        this.#prepare(
+          `
             WITH bucketed AS (
               SELECT
                 node_name,
@@ -773,44 +777,39 @@ export class MetricsStorage {
                 )
             WHERE bucket_seconds = ?
           `,
-          )
-          .run(bucketSeconds, bucketSeconds, cutoff, now, bucketSeconds)
+        ).run(bucketSeconds, bucketSeconds, cutoff, now, bucketSeconds)
       }
 
-      this.#database
-        ?.prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)')
-        .run(ROLLUP_READY_METADATA_KEY, '1')
+      this.#prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(
+        ROLLUP_READY_METADATA_KEY,
+        '1',
+      )
     })
   }
 
-  refreshMetricsRollupBuckets(nodeName: string, timestamps: string[]) {
-    if (!this.getMetricsRollupState().ready || !nodeName || !timestamps.length) {
-      return
-    }
+  // Call inside the same transaction that changed the raw samples.
+  refreshMetricsRollupBuckets(
+    changes: ReadonlyMap<string, readonly string[]>,
+    cutoffMs = Number.NEGATIVE_INFINITY,
+  ) {
+    if (!changes.size || !this.getMetricsRollupState().ready) return
 
-    const affectedBuckets = new Map<number, Set<number>>()
+    const cutoffBucketStart = Math.floor(cutoffMs / 1000)
 
-    for (const bucketSeconds of ROLLUP_BUCKET_SECONDS) {
-      const bucketStarts = new Set<number>()
+    for (const [nodeName, timestamps] of changes) {
+      const times = timestamps.map((timestamp) => Date.parse(timestamp)).filter(Number.isFinite)
 
-      for (const timestamp of timestamps) {
-        const timestampMs = Date.parse(timestamp)
-
-        if (!Number.isFinite(timestampMs)) continue
-
-        bucketStarts.add(Math.floor(timestampMs / (bucketSeconds * 1000)) * bucketSeconds)
-      }
-
-      if (bucketStarts.size) affectedBuckets.set(bucketSeconds, bucketStarts)
-    }
-
-    this.transaction(() => {
-      for (const [bucketSeconds, bucketStarts] of affectedBuckets) {
+      for (const bucketSeconds of ROLLUP_BUCKET_SECONDS) {
+        const bucketStarts = new Set(
+          times.map((time) => Math.floor(time / (bucketSeconds * 1000)) * bucketSeconds),
+        )
         for (const bucketStart of bucketStarts) {
-          this.#refreshMetricsRollupBucket(nodeName, bucketSeconds, bucketStart)
+          if (bucketStart >= cutoffBucketStart) {
+            this.#refreshMetricsRollupBucket(nodeName, bucketSeconds, bucketStart)
+          }
         }
       }
-    })
+    }
   }
 
   #getNodeRollupTimeline(
@@ -824,9 +823,8 @@ export class MetricsStorage {
     const currentBucketStartMs = Math.floor(nowMs / bucketMs) * bucketMs
     const windowEndMs = currentBucketStartMs + bucketMs
     const windowStartMs = windowEndMs - windowSeconds * 1000
-    const rows = this.#db
-      .prepare(
-        `
+    const rows = this.#prepare(
+      `
         SELECT
           bucket_start,
           sample_count,
@@ -844,13 +842,12 @@ export class MetricsStorage {
           AND bucket_start < ?
         ORDER BY bucket_start ASC
       `,
-      )
-      .all(
-        nodeName,
-        bucketSeconds,
-        Math.floor(windowStartMs / 1000),
-        Math.floor(windowEndMs / 1000),
-      ) as {
+    ).all(
+      nodeName,
+      bucketSeconds,
+      Math.floor(windowStartMs / 1000),
+      Math.floor(windowEndMs / 1000),
+    ) as {
       bucket_start: number
       delay_sum: number
       failure_count: number
@@ -891,9 +888,8 @@ export class MetricsStorage {
     const currentBucketStartMs = Math.floor(nowMs / bucketMs) * bucketMs
     const windowEndMs = currentBucketStartMs + bucketMs
     const windowStartMs = windowEndMs - windowSeconds * 1000
-    const row = this.#db
-      .prepare(
-        `
+    const row = this.#prepare(
+      `
         SELECT
           COALESCE(SUM(jitter_sum), 0) AS jitter_sum,
           COALESCE(SUM(jitter_count), 0) AS jitter_count
@@ -903,13 +899,12 @@ export class MetricsStorage {
           AND bucket_start >= ?
           AND bucket_start < ?
       `,
-      )
-      .get(
-        nodeName,
-        bucketSeconds,
-        Math.floor(windowStartMs / 1000),
-        Math.floor(windowEndMs / 1000),
-      ) as { jitter_count: number; jitter_sum: number }
+    ).get(
+      nodeName,
+      bucketSeconds,
+      Math.floor(windowStartMs / 1000),
+      Math.floor(windowEndMs / 1000),
+    ) as { jitter_count: number; jitter_sum: number }
 
     return Number(row.jitter_count) > 0 ? Number(row.jitter_sum) / Number(row.jitter_count) : null
   }
@@ -940,9 +935,8 @@ export class MetricsStorage {
       normalizedNowMs - TIMELINE_BUNDLE_PROFILES['24h'].windowSeconds * 1000,
     ).toISOString()
     const now = new Date(nowMs).toISOString()
-    const rows = this.#db
-      .prepare(
-        `
+    const rows = this.#prepare(
+      `
         SELECT id, timestamp, success, delay
         FROM probe_samples
         WHERE node_name = ?
@@ -950,8 +944,7 @@ export class MetricsStorage {
           AND timestamp <= ?
         ORDER BY timestamp ASC, id ASC
       `,
-      )
-      .all(nodeName, earliestWindowStart, now) as ProbeTimelineBundleRow[]
+    ).all(nodeName, earliestWindowStart, now) as ProbeTimelineBundleRow[]
 
     return {
       '6h': buildTimelineFromRows(
@@ -976,9 +969,8 @@ export class MetricsStorage {
 
     const windowStart = new Date(nowMs - windowSeconds * 1000).toISOString()
     const now = new Date(nowMs).toISOString()
-    const row = this.#db
-      .prepare(
-        `
+    const row = this.#prepare(
+      `
         WITH successful_samples AS (
           SELECT
             delay,
@@ -994,8 +986,7 @@ export class MetricsStorage {
         FROM successful_samples
         WHERE previous_delay IS NOT NULL
       `,
-      )
-      .get(nodeName, windowStart, now) as { jitter: number | null }
+    ).get(nodeName, windowStart, now) as { jitter: number | null }
 
     return row.jitter === null ? null : Number(row.jitter)
   }
@@ -1006,9 +997,8 @@ export class MetricsStorage {
     endMs: number,
     limit: number,
   ): ProbeSampleRange {
-    const rows = this.#db
-      .prepare(
-        `
+    const rows = this.#prepare(
+      `
         SELECT node_name, test_url, timestamp, delay, success, error_type
         FROM probe_samples
         WHERE node_name = ?
@@ -1017,8 +1007,7 @@ export class MetricsStorage {
         ORDER BY timestamp ASC, id ASC
         LIMIT ?
       `,
-      )
-      .all(nodeName, new Date(startMs).toISOString(), new Date(endMs).toISOString(), limit + 1) as {
+    ).all(nodeName, new Date(startMs).toISOString(), new Date(endMs).toISOString(), limit + 1) as {
       delay: number | null
       error_type: string | null
       node_name: string
@@ -1048,15 +1037,13 @@ export class MetricsStorage {
   getLatestSampleTimestamp(nodeName: string, testUrl?: string) {
     const whereTestUrl = testUrl ? 'AND test_url = ?' : ''
     const parameters = testUrl ? [nodeName, testUrl] : [nodeName]
-    const row = this.#db
-      .prepare(
-        `
+    const row = this.#prepare(
+      `
         SELECT MAX(timestamp) AS timestamp
         FROM probe_samples
         WHERE node_name = ? ${whereTestUrl}
       `,
-      )
-      .get(...parameters) as { timestamp: string | null } | undefined
+    ).get(...parameters) as { timestamp: string | null } | undefined
 
     if (!row?.timestamp) {
       return null
@@ -1071,9 +1058,8 @@ export class MetricsStorage {
     const windowStart = new Date(nowMs - windowSeconds * 1000).toISOString()
     const now = new Date(nowMs).toISOString()
     const boundedLimit = Math.max(1, Math.min(200, Math.floor(limit)))
-    const rows = this.#db
-      .prepare(
-        `
+    const rows = this.#prepare(
+      `
         SELECT node_name, test_url, timestamp, delay, success, error_type
         FROM probe_samples
         WHERE node_name = ?
@@ -1082,8 +1068,7 @@ export class MetricsStorage {
         ORDER BY timestamp DESC
         LIMIT ?
       `,
-      )
-      .all(nodeName, windowStart, now, boundedLimit) as {
+    ).all(nodeName, windowStart, now, boundedLimit) as {
       delay: number | null
       error_type: string | null
       node_name: string
@@ -1110,11 +1095,9 @@ export class MetricsStorage {
     const cutoffMs = nowMs - retentionDays * 24 * 60 * 60 * 1000
     const cutoff = new Date(cutoffMs).toISOString()
     const cutoffBucketStart = Math.floor(cutoffMs / 1000)
-    const result = this.#db.prepare('DELETE FROM probe_samples WHERE timestamp < ?').run(cutoff)
+    const result = this.#prepare('DELETE FROM probe_samples WHERE timestamp < ?').run(cutoff)
 
-    this.#db
-      .prepare('DELETE FROM metrics_rollup_buckets WHERE bucket_start < ?')
-      .run(cutoffBucketStart)
+    this.#prepare(PRUNE_ROLLUP_BUCKETS_SQL).run(...ROLLUP_BUCKET_SECONDS, cutoffBucketStart)
 
     return Number(result.changes ?? 0)
   }
@@ -1134,8 +1117,20 @@ export class MetricsStorage {
   }
 
   close() {
+    this.#statements.clear()
     this.#database?.close()
     this.#database = undefined
+  }
+
+  #prepare(sql: string) {
+    let statement = this.#statements.get(sql)
+
+    if (!statement) {
+      statement = this.#db.prepare(sql)
+      this.#statements.set(sql, statement)
+    }
+
+    return statement
   }
 
   get #db() {
@@ -1147,16 +1142,14 @@ export class MetricsStorage {
   }
 
   #removeLegacyFallbackRoundDuplicates() {
-    const fallbackNodes = this.#db
-      .prepare(
-        `
+    const fallbackNodes = this.#prepare(
+      `
         SELECT node_name
         FROM nodes
         WHERE lower(replace(replace(COALESCE(type, ''), ' ', ''), '-', '')) = 'fallback'
       `,
-      )
-      .all() as { node_name: string }[]
-    const removeDuplicates = this.#db.prepare(
+    ).all() as { node_name: string }[]
+    const removeDuplicates = this.#prepare(
       `
         WITH ordered AS (
           SELECT
@@ -1185,120 +1178,99 @@ export class MetricsStorage {
   }
 
   #refreshMetricsRollupBucket(nodeName: string, bucketSeconds: number, bucketStart: number) {
-    const bucketStartMs = bucketStart * 1000
-    const bucketEndMs = bucketStartMs + bucketSeconds * 1000
-    const bucketStartIso = new Date(bucketStartMs).toISOString()
-    const bucketEndIso = new Date(bucketEndMs).toISOString()
+    const start = new Date(bucketStart * 1000).toISOString()
+    const end = new Date((bucketStart + bucketSeconds) * 1000).toISOString()
+    const rows = this.#prepare(
+      `
+      SELECT timestamp, success, delay
+      FROM probe_samples
+      WHERE node_name = ? AND timestamp >= ? AND timestamp < ?
+      ORDER BY timestamp ASC, id ASC
+    `,
+    ).all(nodeName, start, end) as Omit<ProbeTimelineBundleRow, 'id'>[]
 
-    this.#db
-      .prepare(
-        `
-        DELETE FROM metrics_rollup_buckets
-        WHERE node_name = ? AND bucket_seconds = ? AND bucket_start = ?
-      `,
+    if (!rows.length) {
+      this.#prepare(
+        'DELETE FROM metrics_rollup_buckets WHERE node_name = ? AND bucket_seconds = ? AND bucket_start = ?',
+      ).run(nodeName, bucketSeconds, bucketStart)
+      return
+    }
+
+    let successCount = 0
+    let failureCount = 0
+    let delaySum = 0
+    let minDelay: number | null = null
+    let maxDelay: number | null = null
+    let lastSuccessAt: string | null = null
+    let lastSuccessDelay: number | null = null
+    let lastFailureAt: string | null = null
+    let previousDelay: number | null = null
+    let jitterSum = 0
+    let jitterCount = 0
+
+    for (const { timestamp, success, delay } of rows) {
+      if (success === 0) {
+        failureCount += 1
+        lastFailureAt = timestamp
+      }
+      if (success !== 1) continue
+
+      successCount += 1
+      lastSuccessAt = timestamp
+      lastSuccessDelay = delay
+      if (delay === null) continue
+
+      delaySum += delay
+      minDelay = minDelay === null ? delay : Math.min(minDelay, delay)
+      maxDelay = maxDelay === null ? delay : Math.max(maxDelay, delay)
+      if (previousDelay !== null) {
+        jitterSum += Math.abs(delay - previousDelay)
+        jitterCount += 1
+      }
+      previousDelay = delay
+    }
+
+    this.#prepare(
+      `
+      INSERT INTO metrics_rollup_buckets (
+        node_name, bucket_seconds, bucket_start, sample_count, success_count, failure_count,
+        delay_sum, min_delay, max_delay, last_success_at, last_success_delay, last_failure_at,
+        jitter_sum, jitter_count, first_timestamp, last_timestamp
       )
-      .run(nodeName, bucketSeconds, bucketStart)
-    this.#db
-      .prepare(
-        `
-        INSERT INTO metrics_rollup_buckets (
-          node_name,
-          bucket_seconds,
-          bucket_start,
-          sample_count,
-          success_count,
-          failure_count,
-          delay_sum,
-          min_delay,
-          max_delay,
-          last_success_at,
-          last_success_delay,
-          last_failure_at,
-          jitter_sum,
-          jitter_count,
-          first_timestamp,
-          last_timestamp
-        )
-        SELECT
-          node_name,
-          ?,
-          ?,
-          COUNT(*),
-          SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END),
-          SUM(CASE WHEN success = 0 THEN 1 ELSE 0 END),
-          COALESCE(SUM(CASE WHEN success = 1 AND delay IS NOT NULL THEN delay ELSE 0 END), 0),
-          MIN(CASE WHEN success = 1 AND delay IS NOT NULL THEN delay END),
-          MAX(CASE WHEN success = 1 AND delay IS NOT NULL THEN delay END),
-          MAX(CASE WHEN success = 1 THEN timestamp END),
-          (
-            SELECT delay
-            FROM probe_samples
-            WHERE node_name = ?
-              AND timestamp >= ?
-              AND timestamp < ?
-              AND success = 1
-            ORDER BY timestamp DESC, id DESC
-            LIMIT 1
-          ),
-          MAX(CASE WHEN success = 0 THEN timestamp END),
-          COALESCE(
-            (
-              SELECT SUM(ABS(delay - previous_delay))
-              FROM (
-                SELECT
-                  delay,
-                  LAG(delay) OVER (ORDER BY timestamp ASC, id ASC) AS previous_delay
-                FROM probe_samples
-                WHERE node_name = ?
-                  AND timestamp >= ?
-                  AND timestamp < ?
-                  AND success = 1
-                  AND delay IS NOT NULL
-              )
-              WHERE previous_delay IS NOT NULL
-            ),
-            0
-          ),
-          COALESCE(
-            (
-              SELECT COUNT(*)
-              FROM (
-                SELECT
-                  LAG(delay) OVER (ORDER BY timestamp ASC, id ASC) AS previous_delay
-                FROM probe_samples
-                WHERE node_name = ?
-                  AND timestamp >= ?
-                  AND timestamp < ?
-                  AND success = 1
-                  AND delay IS NOT NULL
-              )
-              WHERE previous_delay IS NOT NULL
-            ),
-            0
-          ),
-          MIN(timestamp),
-          MAX(timestamp)
-        FROM probe_samples
-        WHERE node_name = ? AND timestamp >= ? AND timestamp < ?
-        GROUP BY node_name
-      `,
-      )
-      .run(
-        bucketSeconds,
-        bucketStart,
-        nodeName,
-        bucketStartIso,
-        bucketEndIso,
-        nodeName,
-        bucketStartIso,
-        bucketEndIso,
-        nodeName,
-        bucketStartIso,
-        bucketEndIso,
-        nodeName,
-        bucketStartIso,
-        bucketEndIso,
-      )
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(node_name, bucket_seconds, bucket_start) DO UPDATE SET
+        sample_count = excluded.sample_count,
+        success_count = excluded.success_count,
+        failure_count = excluded.failure_count,
+        delay_sum = excluded.delay_sum,
+        min_delay = excluded.min_delay,
+        max_delay = excluded.max_delay,
+        last_success_at = excluded.last_success_at,
+        last_success_delay = excluded.last_success_delay,
+        last_failure_at = excluded.last_failure_at,
+        jitter_sum = excluded.jitter_sum,
+        jitter_count = excluded.jitter_count,
+        first_timestamp = excluded.first_timestamp,
+        last_timestamp = excluded.last_timestamp
+    `,
+    ).run(
+      nodeName,
+      bucketSeconds,
+      bucketStart,
+      rows.length,
+      successCount,
+      failureCount,
+      delaySum,
+      minDelay,
+      maxDelay,
+      lastSuccessAt,
+      lastSuccessDelay,
+      lastFailureAt,
+      jitterSum,
+      jitterCount,
+      rows[0].timestamp,
+      rows[rows.length - 1].timestamp,
+    )
   }
 
   #metricRows(windowSeconds: number, nowMs: number, nodeName?: string) {
@@ -1311,9 +1283,8 @@ export class MetricsStorage {
       ? [nodeName, windowStart, now, windowStart, now]
       : [windowStart, now, windowStart, now]
 
-    return this.#db
-      .prepare(
-        `
+    return this.#prepare(
+      `
         WITH aggregated AS (
           SELECT
             node_name,
@@ -1356,8 +1327,7 @@ export class MetricsStorage {
         FROM aggregated
         ORDER BY aggregated.node_name ASC
       `,
-      )
-      .all(...parameters) as NodeMetricsRow[]
+    ).all(...parameters) as NodeMetricsRow[]
   }
 
   #canUseMetricsRollups(windowSeconds: number) {
@@ -1380,11 +1350,11 @@ export class MetricsStorage {
     ]
 
     if (nodeName) parameters.push(nodeName)
-    parameters.push(bucketSeconds, Math.floor(windowStartMs / 1000), Math.floor(windowEndMs / 1000))
 
-    return this.#db
-      .prepare(
-        `
+    // The separator sorts before ISO timestamp characters, including fractional seconds.
+    // Shift epoch seconds by the JavaScript Date range so the fixed-width tie-break sorts numerically.
+    return this.#prepare(
+      `
         WITH aggregated AS (
           SELECT
             node_name,
@@ -1400,7 +1370,11 @@ export class MetricsStorage {
             MIN(min_delay) AS min_delay,
             MAX(max_delay) AS max_delay,
             MAX(last_success_at) AS last_success_at,
-            MAX(last_failure_at) AS last_failure_at
+            MAX(last_failure_at) AS last_failure_at,
+            MAX(CASE WHEN last_success_at IS NOT NULL THEN
+              last_success_at || '!' || printf('%014d', bucket_start + 8640000000000) || '!' ||
+              COALESCE(CAST(last_success_delay AS TEXT), '')
+            END) AS latest_success
           FROM metrics_rollup_buckets
           WHERE bucket_seconds = ?
             AND bucket_start >= ?
@@ -1418,24 +1392,14 @@ export class MetricsStorage {
           aggregated.avg_delay,
           aggregated.min_delay,
           aggregated.max_delay,
-          (
-            SELECT latest.last_success_delay
-            FROM metrics_rollup_buckets AS latest
-            WHERE latest.node_name = aggregated.node_name
-              AND latest.bucket_seconds = ?
-              AND latest.bucket_start >= ?
-              AND latest.bucket_start < ?
-              AND latest.last_success_at IS NOT NULL
-            ORDER BY latest.last_success_at DESC, latest.bucket_start DESC
-            LIMIT 1
-          ) AS last_delay,
+          CAST(NULLIF(substr(latest_success, instr(latest_success, '!') + 16), '') AS REAL)
+            AS last_delay,
           aggregated.last_success_at,
           aggregated.last_failure_at
         FROM aggregated
         ORDER BY aggregated.node_name ASC
       `,
-      )
-      .all(...parameters) as NodeMetricsRow[]
+    ).all(...parameters) as NodeMetricsRow[]
   }
 
   #nodeMetricsFromRow(row: NodeMetricsRow): NodeMetrics {

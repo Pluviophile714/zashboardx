@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { afterEach, test } from 'node:test'
-import { MetricsStorage } from './storage.js'
+import { FIND_SMART_ROUND_SQL, MetricsStorage, PRUNE_ROLLUP_BUCKETS_SQL } from './storage.js'
 import type { ProbeSample } from './types.js'
 
 const tempDirs: string[] = []
@@ -659,6 +659,72 @@ test('prunes rollup buckets older than the raw sample retention window', () => {
   storage.close()
 })
 
+test('uses indexed ranges for rollup pruning and Smart round lookups', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zashboardx-metrics-plan-'))
+  tempDirs.push(dir)
+  const path = join(dir, 'metrics.sqlite')
+  const storage = new MetricsStorage(path)
+  storage.init()
+  storage.close()
+
+  const db = new DatabaseSync(path)
+  try {
+    const prunePlan = db
+      .prepare('EXPLAIN QUERY PLAN ' + PRUNE_ROLLUP_BUCKETS_SQL)
+      .all(60, 300, 900, 0)
+    const smartPlan = db
+      .prepare('EXPLAIN QUERY PLAN ' + FIND_SMART_ROUND_SQL)
+      .all('Smart', 'https://example.com', at(0), at(1))
+
+    assert.match(
+      prunePlan.map((row) => row.detail).join('\n'),
+      /SEARCH .*idx_metrics_rollup_window.*bucket_seconds=\?.*bucket_start<\?/,
+    )
+    assert.match(
+      smartPlan.map((row) => row.detail).join('\n'),
+      /SEARCH .*idx_probe_samples_node_time.*node_name=\?.*timestamp>\?.*timestamp<\?/,
+    )
+  } finally {
+    db.close()
+  }
+})
+
+test('throttles redundant last_seen writes but keeps type updates and time refreshes', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zashboardx-metrics-node-seen-'))
+  tempDirs.push(dir)
+  const path = join(dir, 'metrics.sqlite')
+  const storage = new MetricsStorage(path)
+  storage.init()
+  const db = new DatabaseSync(path)
+  const row = db.prepare('SELECT type, last_seen FROM nodes WHERE node_name = ?')
+  const nowMs = Date.now()
+  const iso = (offset: number) => new Date(nowMs + offset).toISOString()
+
+  try {
+    storage.recordNode('Node', 'Trojan', nowMs - 60_000)
+    storage.recordNode('Node', 'Trojan', nowMs)
+    storage.insertProbeSample({
+      nodeName: 'Node',
+      testUrl: 'https://example.com',
+      timestamp: iso(0),
+      delay: 80,
+      success: true,
+    })
+    assert.equal(row.get('Node')?.last_seen, iso(-60_000))
+
+    storage.recordNode('Node', 'Smart', nowMs)
+    assert.equal(row.get('Node')?.type, 'Smart')
+    assert.equal(row.get('Node')?.last_seen, iso(0))
+
+    storage.recordNode('Node', null, nowMs + 10 * 60_000)
+    assert.equal(row.get('Node')?.type, 'Smart')
+    assert.equal(row.get('Node')?.last_seen, iso(10 * 60_000))
+  } finally {
+    db.close()
+    storage.close()
+  }
+})
+
 test('aggregates one node into ordered timeline buckets and preserves gaps', () => {
   const storage = createStorage()
   const nowMs = Date.parse('2026-07-05T00:00:00.000Z')
@@ -877,16 +943,24 @@ test('refreshes only affected rollup buckets after a new or corrected sample', (
   storage.recordNode('Smart-01', 'Smart')
   storage.insertProbeSample(initialSample)
   storage.rebuildMetricsRollups(7, nowMs)
-  storage.insertProbeSample({ ...initialSample, timestamp: '2026-07-05T00:04:45.000Z', delay: 120 })
-
-  const rollupStorage = storage as unknown as {
-    refreshMetricsRollupBuckets: (nodeName: string, timestamps: string[]) => void
+  const secondSample = { ...initialSample, timestamp: '2026-07-05T00:04:45.000Z', delay: 120 }
+  const write = () => {
+    storage.insertProbeSample(secondSample)
+    storage.refreshMetricsRollupBuckets(new Map([['Smart-01', [secondSample.timestamp]]]))
   }
 
-  rollupStorage.refreshMetricsRollupBuckets('Smart-01', [
-    initialSample.timestamp,
-    new Date(nowMs).toISOString(),
-  ])
+  assert.throws(
+    () =>
+      storage.transaction(() => {
+        write()
+        throw new Error('rollback')
+      }),
+    /rollback/,
+  )
+  assert.equal(storage.getNodeTimeline('Smart-01', 86_400, 96, nowMs).at(-1)?.sampleCount, 1)
+  assert.equal(storage.getRecentProbeSamples('Smart-01', 3600, 30, nowMs).length, 1)
+
+  storage.transaction(write)
 
   const timeline = storage.getNodeTimeline('Smart-01', 86_400, 96, nowMs)
   const activeBucket = timeline.at(-1)
@@ -896,6 +970,71 @@ test('refreshes only affected rollup buckets after a new or corrected sample', (
   assert.equal(activeBucket?.minDelay, 80)
   assert.equal(activeBucket?.maxDelay, 120)
   storage.close()
+})
+
+test('matches a full rollup rebuild for zero, null, failures and timestamp ties', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zashboardx-metrics-bucket-parity-'))
+  tempDirs.push(dir)
+  const path = join(dir, 'metrics.sqlite')
+  const storage = new MetricsStorage(path)
+  storage.init()
+  const db = new DatabaseSync(path)
+  const rows = db.prepare(
+    'SELECT * FROM metrics_rollup_buckets ORDER BY node_name, bucket_seconds, bucket_start',
+  )
+  const nowMs = Date.parse(at(30))
+  const changes = new Map<string, string[]>([
+    ['Zero', [at(0), at(1), at(2)]],
+    ['Null', [at(0), at(2)]],
+    ['Mixed', ['2026-07-04T00:03:00Z', '2026-07-04T00:03:00.999Z']],
+  ])
+
+  try {
+    storage.rebuildMetricsRollups(7, nowMs)
+    storage.transaction(() => {
+      for (const [index, [nodeName, timestamp, delay, success]] of (
+        [
+          ['Zero', at(0), 7, true],
+          ['Zero', at(0), 9, true],
+          ['Zero', at(0), 0, true],
+          ['Zero', at(1), null, false],
+          ['Zero', at(2), null, false],
+          ['Null', at(0), 12, true],
+          ['Null', at(2), 3, true],
+          ['Null', at(2), null, true],
+          ['Mixed', '2026-07-04T00:03:00Z', 5, true],
+          ['Mixed', '2026-07-04T00:03:00.999Z', 6, true],
+        ] as const
+      ).entries()) {
+        storage.insertProbeSample({
+          nodeName,
+          timestamp,
+          delay,
+          success,
+          testUrl: 'https://example.com/' + index,
+        })
+      }
+      storage.refreshMetricsRollupBuckets(changes)
+    })
+
+    const incremental = rows.all()
+    for (const window of [3600, 21_600, 86_400, 604_800]) {
+      const metrics = storage.getNodeMetrics(window, nowMs)
+      assert.equal(metrics.Zero.lastDelay, 0)
+      assert.equal(metrics.Zero.lastSuccessAt, at(0))
+      assert.equal(metrics.Null.lastDelay, null)
+      assert.equal(metrics.Null.lastSuccessAt, at(2))
+      assert.equal(metrics.Mixed.lastSuccessAt, '2026-07-04T00:03:00Z')
+      assert.equal(metrics.Mixed.lastDelay, 5)
+      assert.deepEqual(storage.getSingleNodeMetrics('Null', window, nowMs), metrics.Null)
+    }
+
+    storage.rebuildMetricsRollups(7, nowMs)
+    assert.deepEqual(rows.all(), incremental)
+  } finally {
+    db.close()
+    storage.close()
+  }
 })
 
 test('serves node summaries from ready rollups without changing their public fields', () => {

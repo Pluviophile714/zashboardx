@@ -14,6 +14,7 @@ import { activeConnections, disconnectById } from '@/assembly/connections'
 import { GLOBAL, IPV6_TEST_URL, NOT_CONNECTED, PROXY_TYPE, SPEEDTEST_MODE } from '@/constant'
 import { getConnectionChains, isProxyGroup } from '@/helper'
 import { showNotification } from '@/helper/notification'
+import { isNonSmartMetricsGroup } from '@/helper/proxyMetricsCandidates'
 import {
   automaticDisconnection,
   iconReflectList,
@@ -184,17 +185,22 @@ const postFrontendLatencySamples = (
   url: string,
   timestamp = new Date().toISOString(),
 ) => {
-  const samples = Object.entries(latencyResults).map(([proxyName, delay]) => {
+  const samples = Object.entries(latencyResults).flatMap(([proxyName, delay]) => {
+    const nodeName = getLatencyTestTargetName(proxyName)
+    if (isNonSmartMetricsGroup(proxyMap.value[nodeName])) return []
+
     const success = delay > NOT_CONNECTED
 
-    return {
-      delay: success ? delay : null,
-      errorType: success ? undefined : 'frontend_failed',
-      nodeName: getLatencyTestTargetName(proxyName),
-      success,
-      testUrl: url,
-      timestamp,
-    }
+    return [
+      {
+        delay: success ? delay : null,
+        errorType: success ? undefined : 'frontend_failed',
+        nodeName,
+        success,
+        testUrl: url,
+        timestamp,
+      },
+    ]
   })
 
   if (samples.length > 0) {

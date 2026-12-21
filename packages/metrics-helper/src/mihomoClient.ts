@@ -38,6 +38,9 @@ const normalizeBaseUrl = (baseUrl: string) => baseUrl.replace(/\/+$/, '')
 
 const isGroupProxy = (proxy: MihomoProxy | undefined) => Array.isArray(proxy?.all)
 
+const isSmartProxy = (proxy: MihomoProxy | undefined) =>
+  proxy?.type?.replace(/[\s-]/g, '').toLowerCase() === 'smart'
+
 const isBuiltinProxy = (name: string, proxy: MihomoProxy | undefined) => {
   const type = proxy?.type?.replace(/[\s-]/g, '').toLowerCase()
 
@@ -84,7 +87,7 @@ const toHistorySamples = (
     })
   }
 
-  if (proxy.type?.replace(/[\s-]/g, '').toLowerCase() === 'smart') {
+  if (isSmartProxy(proxy)) {
     const rounds = new Map<string, ProbeSample>()
 
     for (const sample of samples) {
@@ -164,7 +167,7 @@ export class MihomoClient {
     }
 
     for (const [name, proxy] of Object.entries(proxies)) {
-      if (!isGroupProxy(proxy) || isBuiltinProxy(name, proxy)) {
+      if (!isGroupProxy(proxy) || !isSmartProxy(proxy) || isBuiltinProxy(name, proxy)) {
         continue
       }
 
@@ -234,8 +237,8 @@ export class MihomoClient {
 
         return (
           !isBuiltinProxy(node.name, proxy) &&
-          (!groupNames.has(node.name) || Boolean(node.historySamples?.length)) &&
-          (!isGroupProxy(proxy) || Boolean(node.historySamples?.length))
+          (!(groupNames.has(node.name) || isGroupProxy(proxy)) ||
+            (isSmartProxy(proxy) && Boolean(node.historySamples?.length)))
         )
       })
       .sort((prev, next) => prev.name.localeCompare(next.name, 'zh-Hans-CN'))
