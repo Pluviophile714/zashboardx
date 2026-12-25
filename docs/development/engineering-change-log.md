@@ -692,3 +692,20 @@ R5S CPU, disk I/O, and the live chart behavior still need deployment-side checks
   write path. The persistent write rate is a candidate for separate storage
   optimization that preserves 30-second sampling and seven-day retention. No
   storage settings or database contents were changed.
+
+## 2026-12-25 - Use the same Metrics sample for group and node latency tags
+
+- The proxy group header previously displayed Mihomo's current `/proxies`
+  history while node cards displayed the Metrics Helper's most recent sample.
+  This made the group header and its selected card differ even at the same
+  time. Desktop and mobile group headers now resolve the same Metrics source
+  candidates as node cards and use that source's latest shared sample (or its
+  Metrics aggregate latest delay while raw samples are not loaded yet).
+- The source selection preserves Smart fallback behavior. If there is no
+  Metrics record yet, the existing Mihomo fallback remains available. Chart
+  history and selected historical points are not rewritten or replaced with
+  live values; they continue to show the actual Metrics samples.
+- Added focused wiring coverage for both headers and source selection. All
+  frontend helper tests passed (170/170), targeted ESLint, type check,
+  production build, and proxy-page browser verification (14/14) passed.
+  Local changes only; not committed, pushed, or deployed.

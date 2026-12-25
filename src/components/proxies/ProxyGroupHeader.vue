@@ -34,6 +34,7 @@
       :loading="isLatencyTesting"
       :name="proxyGroup.now"
       :group-name="proxyGroup.name"
+      :latency-override="currentMetricsLatency"
       smart-fallback
       @click.stop="emit('latency-test')"
     />
@@ -73,6 +74,7 @@ import LatencyTag from './LatencyTag.vue'
 import ProxyGroupFilter from './ProxyGroupFilter.vue'
 import ProxyGroupNow from './ProxyGroupNow.vue'
 import ProxyName from './ProxyName.vue'
+import { getProxyGroupMetricsLatency } from './smartOutbound'
 
 const props = defineProps<{
   name: string
@@ -90,6 +92,7 @@ const { getShortcutKey } = useKeyboardShortcuts()
 const { showTip } = useTooltip()
 const proxyGroup = computed(() => proxyMap.value[props.name])
 const hasNestedGroups = computed(() => getDirectChildProxyGroups(props.name).length > 0)
+const currentMetricsLatency = computed(() => getProxyGroupMetricsLatency(proxyGroup.value.now))
 
 const downloadTotal = computed(() => getDownloadSpeedByProxyGroup(props.name))
 
