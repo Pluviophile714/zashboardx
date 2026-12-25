@@ -672,4 +672,23 @@ R5S CPU, disk I/O, and the live chart behavior still need deployment-side checks
   Windows shell did not have `CHROME_BIN` set. Re-running with the installed
   Chrome path completed all browser assertions (14/14). The local preview on
   port 5182 returned HTTP 200. No sampling, backend, API, or chart behavior
-  was changed; no commit, push, or deployment was performed.
+  was changed. This change was later committed as `d2089da6`, pushed to
+  `master`, and deployed to the R5S; both containers and the Metrics health
+  endpoint were verified after deployment.
+
+## 2026-12-25 - Observe Metrics NVMe I/O after deployment
+
+- Confirmed `/opt/zashboardx/metrics-data` still resolves to the NVMe-backed
+  data directory. The live database was 2.2 GiB and its WAL was 18.3 MiB.
+- Sampled `docker stats` Block I/O for two consecutive ~5-minute windows after
+  the deployment. The first included a short read burst (+64 MiB read,
+  +47 MiB written). In the second window the container increased by about
+  3 MiB read and 49 MiB written, an approximate short-window extrapolation of
+  13 GiB/day written. This is a brief estimate, not a 24-hour measurement.
+- Sampled CPU was mostly idle, with one 61.7% point during the first window;
+  the second window peaked at 8.1%. This does not indicate sustained CPU load.
+- The deployment commit changed frontend Metrics consumers but no
+  `packages/metrics-helper` files, so it did not introduce a new database
+  write path. The persistent write rate is a candidate for separate storage
+  optimization that preserves 30-second sampling and seven-day retention. No
+  storage settings or database contents were changed.
