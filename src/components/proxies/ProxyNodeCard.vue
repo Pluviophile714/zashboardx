@@ -12,24 +12,24 @@
     @contextmenu.stop.prevent="handlerLatencyTest"
   >
     <div
-      class="w-full flex-1 text-sm"
-      :class="truncateProxyName && 'truncate'"
-      @mouseenter="checkNodeTextTruncation"
+      class="w-full flex-1"
+      :class="$slots['group-action'] && 'flex items-start gap-1'"
     >
-      <ProxyIcon
-        v-if="node?.icon"
-        class="-mt-[2px] shrink-0 align-middle"
-        :icon="node.icon"
-        :fill="active ? 'fill-primary-content' : 'fill-base-content'"
-      /><span
-        v-if="active"
-        class="text-primary-content"
-        >{{ node.name }}</span
-      ><span
-        v-else
-        class="text-base-content"
-        >{{ node.name }}</span
+      <div
+        class="min-w-0 flex-1 text-sm"
+        :class="truncateProxyName ? 'truncate' : 'break-words'"
+        @mouseenter="checkNodeTextTruncation"
       >
+        <ProxyIcon
+          v-if="node?.icon"
+          class="-mt-[2px] shrink-0 align-middle"
+          :icon="node.icon"
+          :fill="active ? 'fill-primary-content' : 'fill-base-content'"
+        /><span :class="active ? 'text-primary-content' : 'text-base-content'">{{
+          node.name
+        }}</span>
+      </div>
+      <slot name="group-action" />
     </div>
 
     <div
@@ -46,6 +46,7 @@
         <span
           v-if="cardAvailabilityLabel"
           :class="cardAvailabilityClass"
+          :title="smartMetricsSourceLabel"
         >
           {{ cardAvailabilityLabel }}
         </span>
@@ -55,6 +56,7 @@
           :loading="isLatencyTesting"
           :group-name="groupName"
           :latency-override="cardLatencyOverride"
+          :latency-source-label="smartMetricsSourceLabel"
           :disable-history-tip="true"
           @click.stop="handlerLatencyTest"
           @pointerenter.stop="handlerLatencyDetailsTip"
@@ -174,7 +176,7 @@ import {
   type LatencyTimelineChartState,
 } from './latencyTimelineChart'
 import ProxyIcon from './ProxyIcon.vue'
-import { getSmartOutbound } from './smartOutbound'
+import { getSmartFallbackDelay, getSmartFallbackSource, getSmartOutbound } from './smartOutbound'
 
 const LATENCY_DETAIL_SEGMENTS = 30
 const LATENCY_BAR_SEGMENTS = LATENCY_DETAIL_SEGMENTS
@@ -248,6 +250,7 @@ let latencyDetailsTipCleanup: (() => void) | undefined
 let latencyDetailsViewportCleanup: (() => void) | undefined
 let activeLatencyDetailsTip: Instance | null = null
 let activeLatencyDetailsSourceName = ''
+let activeLatencyDetailsUsesSmartFallback = false
 let activeLatencyDetailsAnchor: HTMLElement | null = null
 let activeLatencyDetailsCompact = false
 let activeLatencyDetailsPlacement: DesktopLatencyDetailsPlacement | undefined
@@ -501,7 +504,18 @@ const getSharedMetricsResolution = () => {
   return null
 }
 
+const smartMetricsSource = computed(() => getSmartFallbackSource(props.name))
+const smartMetricsSourceLabel = computed(() => {
+  const source = smartMetricsSource.value
+  if (!source) return
+  return t(source.source === 'active' ? 'smartMetricsActive' : 'smartMetricsRecommended', {
+    name: source.name,
+  })
+})
+
 const getMetricsCandidateNames = () => {
+  if (smartMetricsSource.value) return [smartMetricsSource.value.name]
+
   const resolvedName = getNowProxyNodeName(props.name)
   const smartOutbound = getSmartOutbound(resolvedName || props.name) || getSmartOutbound(props.name)
 
@@ -541,7 +555,9 @@ const getLatencyStabilityHistory = () => {
     return []
   }
 
-  return (getHistoryByName(props.name, props.groupName) ?? []).map((item, index) => ({
+  const source = smartMetricsSource.value
+  const history = getHistoryByName(source?.name ?? props.name, source ? undefined : props.groupName)
+  return (history ?? []).map((item, index) => ({
     delay: item.delay,
     identity: `local:${item.time}:${item.delay}:${index}`,
   }))
@@ -694,6 +710,8 @@ const cardLatencyOverride = computed(() => {
     return NOT_CONNECTED
   }
 
+  if (smartMetricsSource.value) return getSmartFallbackDelay(smartMetricsSource.value.name)
+
   return getHistoryByName(props.name, props.groupName)?.at(-1)?.delay
 })
 
@@ -759,10 +777,11 @@ const getLatencyTimelineChartState = (
 
 const getLocalLatencyDetailsHistory = () => {
   const cutoff = Date.now() - LATENCY_DETAILS_LOCAL_MAX_AGE
+  const source = smartMetricsSource.value
 
   return getDisplayHistoryByName(
-    props.name,
-    props.groupName,
+    source?.name ?? props.name,
+    source ? undefined : props.groupName,
     LATENCY_AVAILABILITY_MAX_SAMPLES,
   ).filter((item) => {
     const timestamp = Date.parse(item.time)
@@ -808,7 +827,7 @@ const getLatencyDetailsHistorySource = () => {
   return {
     history: getLocalLatencyDetailsHistory(),
     label: '本机近30次',
-    sourceName: props.name,
+    sourceName: smartMetricsSource.value?.name ?? props.name,
   }
 }
 
@@ -857,13 +876,22 @@ const refreshActiveR5sLatencyDetails = () => {
 
 const startActiveLatencyDetailsRefresh = () => {
   stopLatencyDetailsMetricsWatch?.()
-  stopLatencyDetailsMetricsWatch = watch(proxyMetricsUpdatedAt, (updatedAt, previousUpdatedAt) => {
-    if (!updatedAt || updatedAt === previousUpdatedAt) {
-      return
-    }
+  const stopSourceWatch = activeLatencyDetailsUsesSmartFallback
+    ? watch(getR5sLatencySampleSourceName, (sourceName) => {
+        if (sourceName !== activeLatencyDetailsSourceName) {
+          activeLatencyDetailsTip?.destroy()
+        }
+      })
+    : undefined
+  const stopMetricsWatch = watch(proxyMetricsUpdatedAt, (updatedAt, previousUpdatedAt) => {
+    if (!updatedAt || updatedAt === previousUpdatedAt) return
 
     refreshActiveR5sLatencyDetails()
   })
+  stopLatencyDetailsMetricsWatch = () => {
+    stopSourceWatch?.()
+    stopMetricsWatch()
+  }
 }
 
 const stopActiveLatencyDetailsRefresh = () => {
@@ -1014,6 +1042,14 @@ const renderActiveLatencyDetailsTip = (renderOptions: LatencyDetailsTipRenderOpt
   const anchor = activeLatencyDetailsAnchor
 
   if (!instance || instance.state.isDestroyed || !anchor) {
+    return
+  }
+
+  if (
+    activeLatencyDetailsUsesSmartFallback &&
+    getR5sLatencySampleSourceName() !== activeLatencyDetailsSourceName
+  ) {
+    instance.destroy()
     return
   }
 
@@ -1489,6 +1525,13 @@ const createLatencyDetailsTip = (renderOptions: LatencyDetailsTipRenderOptions =
   title.textContent = node.value?.name ?? props.name
   root.append(title)
 
+  if (smartMetricsSourceLabel.value) {
+    const source = document.createElement('div')
+    source.className = 'mb-1 break-words text-center text-xs text-base-content/65'
+    source.textContent = smartMetricsSourceLabel.value
+    root.append(source)
+  }
+
   const freshness = getProxyMetricsFreshness(
     sharedMetrics?.lastSampleAt,
     proxyMetricsLiveConnected.value,
@@ -1543,7 +1586,8 @@ const createLatencyDetailsTip = (renderOptions: LatencyDetailsTipRenderOptions =
       : '24h可用率: --'
     availability.title = sharedMetrics
       ? sharedMetricsResolution?.usesResolvedNode
-        ? `基于当前最终节点 ${sharedMetricsResolution.sourceName} 的 R5S 指标助手记录`
+        ? (smartMetricsSourceLabel.value ??
+          `基于当前最终节点 ${sharedMetricsResolution.sourceName} 的 R5S 指标助手记录`)
         : '基于 R5S 指标助手长期采集记录'
       : 'R5S 指标助手暂无该节点记录，本机近30次只用于短期状态'
     failure.className = availabilityNote.className
@@ -1646,12 +1690,17 @@ const handlerLatencyDetailsTip = async (e: Event) => {
 
   void refreshProxyMetricsTimelineBundle(timelineSourceName, { force: true })
   const refresh = refreshLatencyDetailsTimeline(timelineSourceName, activeLatencyTimelineWindow)
+  const usesSmartFallback = Boolean(smartMetricsSource.value)
 
   await openWithDeferredRefresh({
     refresh,
     waitMs: LATENCY_DETAILS_R5S_PREFETCH_TIMEOUT,
     open: () => {
-      if (!hasLatencyDetailsHistory()) return null
+      if (
+        !hasLatencyDetailsHistory() ||
+        (usesSmartFallback && getR5sLatencySampleSourceName() !== timelineSourceName)
+      )
+        return null
       if (!compact && !isHoveringElement(anchor) && !isHoveringElement(cardRef.value)) return null
 
       const viewport = getLatencyDetailsViewportSize(
@@ -1708,6 +1757,7 @@ const handlerLatencyDetailsTip = async (e: Event) => {
           if (activeLatencyDetailsTip === destroyedInstance) {
             activeLatencyDetailsTip = null
             activeLatencyDetailsSourceName = ''
+            activeLatencyDetailsUsesSmartFallback = false
             activeLatencyDetailsAnchor = null
             activeLatencyDetailsPlacement = undefined
             stopActiveLatencyDetailsRefresh()
@@ -1741,6 +1791,7 @@ const handlerLatencyDetailsTip = async (e: Event) => {
 
       activeLatencyDetailsTip = instance
       activeLatencyDetailsSourceName = timelineSourceName
+      activeLatencyDetailsUsesSmartFallback = usesSmartFallback
       activeLatencyDetailsAnchor = anchor
       activeLatencyDetailsCompact = compact
       startActiveLatencyDetailsRefresh()

@@ -1,13 +1,17 @@
 <script setup lang="ts">
-import { handlerProxySelect } from '@/assembly/proxies'
-import { PROXY_CARD_SIZE } from '@/constant'
+import { handlerProxySelect, proxyMap } from '@/assembly/proxies'
+import { PROXY_CARD_SIZE, PROXY_TYPE } from '@/constant'
 import { useCollapseTransition } from '@/composables/use-collapse-transition'
 import { scrollNodeIntoViewKey } from '@/helper/proxies-scroll'
+import { openProxyGroupChain } from '@/helper/proxy-group-chain'
+import { resolveProxyGroupBrowseAction } from '@/helper/proxyGroupBrowse'
 import { PROXIES_PARENT_CLASS } from '@/helper/utils'
 import { minProxyCardWidth, proxyCardSize } from '@/store/settings'
 import { useVirtualizer } from '@tanstack/vue-virtual'
 import { useElementSize, useResizeObserver } from '@vueuse/core'
 import { computed, nextTick, onBeforeUnmount, onMounted, provide, ref, watch } from 'vue'
+import { ArrowRightIcon, CheckIcon } from '@heroicons/vue/24/outline'
+import { useI18n } from 'vue-i18n'
 import ProxyNodeCard from './ProxyNodeCard.vue'
 
 const GAP = 8
@@ -16,7 +20,60 @@ const props = defineProps<{
   name?: string
   now?: string
   renderProxies: string[]
+  drillable?: boolean
+  browseOnly?: boolean
+  allowBranchSelection?: boolean
 }>()
+
+const emit = defineEmits<{
+  (event: 'drill-into', groupName: string): void
+}>()
+const { t } = useI18n()
+const parentType = computed(() =>
+  props.name ? proxyMap.value[props.name]?.type.toLowerCase() : undefined,
+)
+const isChildGroup = (nodeName: string) => Boolean(proxyMap.value[nodeName]?.all?.length)
+const openChildGroup = (nodeName: string) => {
+  if (props.drillable) {
+    emit('drill-into', nodeName)
+  } else if (props.name) {
+    openProxyGroupChain(props.name, nodeName)
+  }
+}
+
+const canSelectWithinBranch = (nodeName: string) =>
+  props.drillable &&
+  props.allowBranchSelection &&
+  props.now !== nodeName &&
+  !isChildGroup(nodeName) &&
+  (parentType.value === PROXY_TYPE.Selector || parentType.value === PROXY_TYPE.Smart)
+
+const selectMember = (nodeName: string) => {
+  if (props.name && proxyMap.value[props.name]?.all?.includes(nodeName)) {
+    void handlerProxySelect(props.name, nodeName)
+  }
+}
+
+const handleNodeClick = (nodeName: string) => {
+  if (!props.name) return
+  if (!props.drillable) {
+    void handlerProxySelect(props.name, nodeName)
+    return
+  }
+
+  const action = resolveProxyGroupBrowseAction(
+    parentType.value,
+    isChildGroup(nodeName),
+    Boolean(props.browseOnly),
+  )
+  if (action === 'drill') {
+    emit('drill-into', nodeName)
+    return
+  }
+  if (action === 'ignore') return
+
+  selectMember(nodeName)
+}
 
 const rootRef = ref<HTMLElement | null>(null)
 const scrollEl = ref<HTMLElement | null>(null)
@@ -263,8 +320,38 @@ onBeforeUnmount(cancelCorrect)
           :name="node"
           :group-name="name"
           :active="node === now"
-          @click.stop="name && handlerProxySelect(name, node)"
-        />
+          @click.stop="handleNodeClick(node)"
+        >
+          <template
+            v-if="name && isChildGroup(node)"
+            #group-action
+          >
+            <button
+              type="button"
+              class="btn btn-ghost size-9 min-h-9 shrink-0 p-0"
+              :class="node === now && 'text-primary-content'"
+              :aria-label="t('browseChildGroups', { name: node })"
+              :title="t('browseChildGroups', { name: node })"
+              @click.stop="openChildGroup(node)"
+            >
+              <ArrowRightIcon class="size-4" />
+            </button>
+          </template>
+          <template
+            v-else-if="canSelectWithinBranch(node)"
+            #group-action
+          >
+            <button
+              type="button"
+              class="btn btn-ghost size-9 min-h-9 shrink-0 p-0"
+              :aria-label="t('selectWithinGroup', { name: node, group: name })"
+              :title="t('selectWithinGroup', { name: node, group: name })"
+              @click.stop="selectMember(node)"
+            >
+              <CheckIcon class="size-4" />
+            </button>
+          </template>
+        </ProxyNodeCard>
       </div>
       <div :style="{ height: `${bottomSpacer}px` }" />
     </div>

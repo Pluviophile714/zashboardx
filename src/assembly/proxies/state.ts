@@ -96,6 +96,9 @@ export const getLatencyByName = (proxyName: string, groupName?: string) => {
   return getLatencyMap(getTestUrlBucket(groupName)).value.get(proxyName) ?? NOT_CONNECTED
 }
 
+export const getLatestProbeDelay = (proxyName: string, groupName?: string) =>
+  last(readHistory(proxyName, getTestUrlBucket(groupName)))?.delay
+
 export const getHistoryByName = (proxyName: string, groupName?: string) => {
   if (groupName && independentLatencyTest.value && can('independentLatency')) {
     const proxyNode = proxyMap.value[proxyName]

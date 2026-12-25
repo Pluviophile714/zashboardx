@@ -7,6 +7,13 @@ const props = defineProps<{
   name: string
   now: string
   renderProxies: string[]
+  drillable?: boolean
+  browseOnly?: boolean
+  allowBranchSelection?: boolean
+}>()
+
+const emit = defineEmits<{
+  (event: 'drill-into', groupName: string): void
 }>()
 
 const groupedProxies = computed(() => groupProxiesByProviderName(props.renderProxies))
@@ -51,6 +58,10 @@ onBeforeUnmount(() => {
         :name="name"
         :now="now"
         :render-proxies="proxies"
+        :drillable="drillable"
+        :browse-only="browseOnly"
+        :allow-branch-selection="allowBranchSelection"
+        @drill-into="emit('drill-into', $event)"
       />
     </div>
   </div>

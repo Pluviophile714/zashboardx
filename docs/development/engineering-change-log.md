@@ -567,3 +567,109 @@ like live data even while the in-memory aggregation was still being built.
 type check and production build passed. Includes indexed query plans, Rollup
 parity with a full rebuild, batch rollback, and policy-group source selection.
 R5S CPU, disk I/O, and the live chart behavior still need deployment-side checks.
+
+## 2026-12-23 - Browse alternate groups from the chain strip
+
+- The existing chain popup starts on the actual route, then tracks its own
+  browse path. Chevron actions list a parent's child groups, including hidden
+  groups. Browsing and navigating back do not select a proxy.
+- Automatic groups drill into child cards inside the popup. Selector cards
+  preserve their live click behavior on the current route and have a separate
+  drill button. Off-route leaf clicks do not select; an explicit group-local
+  action can change an eligible Selector or Smart group without writing its
+  parent. Shared groups on the current route are not eligible for that action.
+- Keep the previous inline penetration prototype untouched. No Metrics Helper,
+  SSE, availability or latency history logic changed.
+- The loopback-only preview fixture lives in `test/preview-proxy-chain.mjs`.
+  Browser checks on desktop and a 390px mobile viewport confirmed zero proxy
+  selection requests while browsing, a Smart-only mock write for explicit
+  group-local selection, and a Selector-only mock write for explicit switching.
+  Eight focused tests, ESLint, type check, and production build passed. Real
+  Mihomo behavior was not tested.
+
+**Release:** Local branch only; not committed, pushed, or deployed.
+
+## 2026-12-24 - Retire inline penetration and fix folder bar overlap
+
+- Remove the desktop and mobile inline penetration sections and their
+  translations. The chain popup remains the entry point for browsing child
+  groups.
+- Place the sticky folder bar above card latency tags and below the main
+  toolbar and overlay panels. Preserve horizontal folder scrolling and the
+  folder manager button.
+- The local preview now includes enough groups to scroll and serves mock
+  24h availability for leaf nodes and Smart. Browser checks at 390px and
+  1280px confirmed the badge in expanded cards and the chain popup. The
+  mobile scroll check found zero foreground latency tags across 88 overlaps
+  with the folder bar, and the folder manager opened while the bar was sticky.
+- Eight focused tests, ESLint, type check, and production build passed.
+- Repeated the browser checks against a loopback preview populated with the
+  current OpenClash proxy graph and the R5S 24h Metrics response. Both widths
+  displayed the Smart badge and all four members. Browsing sent zero proxy
+  selection requests, and the folder manager stayed reachable while scrolling.
+
+**Release:** Local preview awaiting review.
+
+### Follow-up: Open a child branch from its main-list card
+
+- A child group card now has a separate browse arrow in the main list. It
+  opens the chain popup rooted at the parent and focuses that child. The card
+  body still selects as before; ordinary node cards have no browse arrow.
+- Tested the real-config snapshot at 1280px and 390px: opening the Hong Kong
+  branch did not send a selection request or change the active Japan branch.
+  Nine focused tests, targeted ESLint, type check, and production build passed.
+
+### Follow-up: Keep compact group titles from clipping
+
+- Let the expanded compact group header grow for the filter controls instead
+  of shrinking the title. Keep the collapsed card height and the full title
+  line in both states.
+- Verified Proxy, ProxyGame, and Netflix on the real-config preview, including
+  opening the Proxy filter and checking the browse arrow. Type check, targeted
+  ESLint, and production build passed.
+
+### Follow-up: Show a sourced delay for unsampled nested Smart groups
+
+- The group header and node-card latency tags keep their usual reading. If
+  the Smart group has no samples, use a measured active leaf first, otherwise
+  resolve the ranked member through its nested groups to a measured leaf.
+  Label the source in the latency tag. No chart, strip, or availability data
+  is inherited by this fallback.
+- Verified with a loopback OpenClash snapshot including real Smart ranks:
+  ProxyGame and Aggregate Smart showed the same recommended-node delay at
+  desktop and mobile widths. Japan Smart and US Aggregate Smart retained
+  their own delay and 24h badge. Frontend helper tests (167), targeted ESLint,
+  type check, and production build passed. No live configuration was changed.
+
+### Follow-up: Use one source for all nested Smart card metrics
+
+- When a Smart group has no measurements of its own, resolve a measured
+  active outbound first, or follow the ranked member through nested groups
+  to a measured node. Use that node's existing Metrics records for the
+  latency number, recent strip, 24h availability, and all chart windows.
+  The card tooltip and the detail heading identify the node and why it was
+  chosen. An open fallback detail cannot mix samples after the source changes.
+- Preserve existing group samples (including failures), storage, polling,
+  SSE, full 1h cache, and chart drilldown behavior. No group selection or
+  additional background probes are introduced.
+- The read-only R5S history preview at 1280px and 390px rendered the Aggregate
+  Smart strip, 24h badge, and 1h/6h/24h/7d charts from the same leaf. Japan
+  Smart kept its own data. All 167 frontend helper tests, type check, targeted
+  ESLint, and production build passed. No deployment was performed.
+
+### Follow-up: Catch up after an SSE event races with a snapshot request
+
+- If a `snapshot_ready` SSE event arrives while the shared snapshot request is
+  already in flight, remember that a catch-up is needed instead of dropping
+  the event. When the older request settles, compare its snapshot time with
+  the latest event and issue one forced refresh if it is behind. Multiple
+  events during the same request coalesce into that single catch-up.
+- Added a regression test that holds an older response, emits two newer events,
+  then verifies exactly one follow-up request installs the newest snapshot.
+  The focused SSE tests passed (10/10), the complete frontend helper tests
+  passed (168/168), targeted ESLint, type check, and production build passed.
+  The first `pnpm test:verify` attempt could not start Chrome because the
+  Windows shell did not have `CHROME_BIN` set. Re-running with the installed
+  Chrome path completed all browser assertions (14/14). The local preview on
+  port 5182 returned HTTP 200. No sampling, backend, API, or chart behavior
+  was changed; no commit, push, or deployment was performed.

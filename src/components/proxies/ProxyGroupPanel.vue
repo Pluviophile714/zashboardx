@@ -12,6 +12,7 @@
         :proxies-count="proxiesCount"
         :is-latency-testing="isLatencyTesting"
         :display-content="true"
+        :in-chain-modal="true"
         @latency-test="handlerLatencyTest"
       />
       <ProxyGroupHeader
@@ -19,6 +20,7 @@
         :name="name"
         :proxies-count="proxiesCount"
         :is-latency-testing="isLatencyTesting"
+        :in-chain-modal="true"
         @latency-test="handlerLatencyTest"
       />
     </div>
@@ -27,6 +29,10 @@
       :name="name"
       :now="proxyGroup.now"
       :render-proxies="renderProxies"
+      :drillable="true"
+      :browse-only="browseOnly"
+      :allow-branch-selection="allowBranchSelection"
+      @drill-into="emit('drill-into', $event)"
     />
   </div>
 </template>
@@ -44,6 +50,12 @@ import ProxyGroupHeaderForMobile from './ProxyGroupHeaderForMobile.vue'
 
 const props = defineProps<{
   name: string
+  browseOnly?: boolean
+  allowBranchSelection?: boolean
+}>()
+
+const emit = defineEmits<{
+  (event: 'drill-into', groupName: string): void
 }>()
 
 const proxyGroup = computed(() => proxyMap.value[props.name])

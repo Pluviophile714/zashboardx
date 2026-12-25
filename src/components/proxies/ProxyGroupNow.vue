@@ -9,7 +9,9 @@
       <ProxyName
         :name="proxyGroup.now"
         :class="
-          isNowAGroup && 'hover:bg-base-300 hover:-mx-1 hover:rounded-lg hover:px-1 hover:shadow'
+          !disableChain &&
+          isNowAGroup &&
+          'hover:bg-base-300 hover:-mx-1 hover:rounded-lg hover:px-1 hover:shadow'
         "
         class="text-base-content text-xs md:text-sm"
         @click="handlerClickNow"
@@ -54,6 +56,7 @@ import { getActiveConnectionOutbound, getSmartOutbound, getTopSmartNode } from '
 const props = defineProps<{
   name: string
   mobile?: boolean
+  disableChain?: boolean
 }>()
 const proxyGroup = computed(() => proxyMap.value[props.name])
 const { showTip } = useTooltip()
@@ -116,7 +119,7 @@ const topSmartNode = computed(() => {
 })
 
 const handlerClickNow = (e: Event) => {
-  if (isNowAGroup.value) {
+  if (!props.disableChain && isNowAGroup.value) {
     e.stopPropagation()
     openProxyGroupChain(props.name)
   }

@@ -4,6 +4,8 @@
       'latency-tag bg-base-100 h-5 w-10 rounded-xl text-xs select-none md:hover:shadow-sm',
       color,
     ]"
+    :title="fallbackLabel"
+    :aria-label="fallbackLabel ? `${latency} ms. ${fallbackLabel}` : undefined"
     @mouseenter="handlerHistoryTip"
   >
     <Transition name="latency-state">
@@ -35,6 +37,8 @@ import { BoltIcon } from '@heroicons/vue/24/outline'
 import { CountUp } from 'countup.js'
 import dayjs from 'dayjs'
 import { computed, onUnmounted, ref, watch } from 'vue'
+import { useI18n } from 'vue-i18n'
+import { getSmartFallbackDelay, getSmartFallbackSource } from './smartOutbound'
 
 const { showTip } = useTooltip()
 const handlerHistoryTip = (e: Event) => {
@@ -74,13 +78,32 @@ const props = defineProps<{
   groupName?: string
   disableHistoryTip?: boolean
   latencyOverride?: number | null
+  latencySourceLabel?: string
+  smartFallback?: boolean
 }>()
+const { t } = useI18n()
 const latencyRef = ref<HTMLElement | null>(null)
-const latency = computed(() =>
+const primaryLatency = computed(() =>
   props.latencyOverride !== undefined
     ? (props.latencyOverride ?? NOT_CONNECTED)
     : getLatencyByName(props.name ?? '', props.groupName),
 )
+const fallback = computed(() => {
+  if (!props.smartFallback || !props.name || primaryLatency.value > NOT_CONNECTED) return
+  return getSmartFallbackSource(props.name)
+})
+const latency = computed(() => {
+  const source = fallback.value
+  return (source && getSmartFallbackDelay(source.name)) ?? primaryLatency.value
+})
+const fallbackLabel = computed(() => {
+  if (props.latencySourceLabel) return props.latencySourceLabel
+  const result = fallback.value
+  if (!result) return
+  return t(result.source === 'active' ? 'smartMetricsActive' : 'smartMetricsRecommended', {
+    name: result.name,
+  })
+})
 let countUp: CountUp | null = null
 let shownLatency = latency.value
 

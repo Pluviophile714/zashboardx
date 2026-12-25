@@ -33,6 +33,7 @@ const SHARED_RAW_SAMPLES_WINDOW_SECONDS = 60 * 60
 
 let lastFetchTime = 0
 let pendingRefresh: Promise<void> | undefined
+let refreshAfterPending = false
 const proxyMetricsSamplesFetchTimeMap = new Map<string, number>()
 const pendingSamplesRefreshMap = new Map<string, Promise<ProxyMetricsSample[] | null>>()
 const proxyMetricsDetailsFetchTimeMap = new Map<string, number>()
@@ -141,6 +142,13 @@ export const refreshProxyMetrics = async (options: { force?: boolean } = {}) => 
     proxyMetricsUpdatedAt.value = Date.parse(response.generatedAt) || Date.now()
   })().finally(() => {
     pendingRefresh = undefined
+
+    if (!refreshAfterPending) return
+
+    refreshAfterPending = false
+    if (proxyMetricsLastEventAt.value > proxyMetricsUpdatedAt.value) {
+      queueMicrotask(() => void refreshProxyMetrics({ force: true }))
+    }
   })
 
   return pendingRefresh
@@ -166,6 +174,11 @@ export const startProxyMetricsLiveUpdates = (
       proxyMetricsLastEventAt.value = eventAt
 
       if (eventAt <= proxyMetricsUpdatedAt.value) {
+        return
+      }
+
+      if (pendingRefresh) {
+        refreshAfterPending = true
         return
       }
 
@@ -277,6 +290,11 @@ export const getProxyMetricsSamplesCacheKey = (
   metricsWindow = '24h',
   limit = 30,
 ) => `${metricsWindow}\n${limit}\n${nodeName}`
+
+export const getLatestProxyMetricsSample = (nodeName: string) =>
+  proxyMetricsSamplesMap.value[
+    getProxyMetricsSamplesCacheKey(nodeName, SHARED_RAW_SAMPLES_WINDOW, SHARED_RAW_SAMPLES_LIMIT)
+  ]?.at(-1)
 
 export const getProxyMetricsSamplesSnapshotAt = (
   nodeName: string,

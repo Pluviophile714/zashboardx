@@ -37,7 +37,6 @@
         :now="proxyGroup.now"
         :render-proxies="renderProxies"
       />
-      <ProxyPenetrationSection :group-name="name" />
     </template>
   </CollapseCard>
 </template>
@@ -56,7 +55,6 @@ import ProxiesContent from './ProxiesContent.vue'
 import ProxyGroupHeader from './ProxyGroupHeader.vue'
 import ProxyGroupHeaderForMobile from './ProxyGroupHeaderForMobile.vue'
 import ProxyPreview from './ProxyPreview.vue'
-import ProxyPenetrationSection from './ProxyPenetrationSection.vue'
 
 const props = defineProps<{
   name: string

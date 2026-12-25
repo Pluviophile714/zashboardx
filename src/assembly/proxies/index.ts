@@ -105,27 +105,6 @@ export const getDirectChildProxyGroups = (groupName: string) => {
   })
 }
 
-export const getDescendantProxyGroups = (groupName: string) => {
-  const descendants: string[] = []
-  const visited = new Set<string>([groupName])
-
-  const walk = (name: string) => {
-    getDirectChildProxyGroups(name).forEach((childGroupName) => {
-      if (visited.has(childGroupName)) {
-        return
-      }
-
-      visited.add(childGroupName)
-      descendants.push(childGroupName)
-      walk(childGroupName)
-    })
-  }
-
-  walk(groupName)
-
-  return descendants
-}
-
 // ---------- 按后端路由的组装动作 ----------
 
 export const fetchProxies = () => clash.fetchProxies()

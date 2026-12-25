@@ -8,11 +8,13 @@ import {
 import {
   hasProxyMetricsOneHourSamplesReady,
   proxyMetricsDetailsMap,
+  proxyMetricsLastEventAt,
   proxyMetricsLiveConnected,
   proxyMetricsOneHourSamplesReadyMap,
   proxyMetricsSamplesMap,
   proxyMetricsSamplesSnapshotMap,
   proxyMetricsUpdatedAt,
+  refreshProxyMetrics,
   refreshProxyMetricsDetails,
   startProxyMetricsLiveUpdates,
 } from '../../store/proxyMetrics.ts'
@@ -188,6 +190,84 @@ test('refreshes the shared metrics snapshot only for newer live events', async (
     assert.equal(proxyMetricsUpdatedAt.value, Date.parse('2026-08-11T02:03:00.000Z'))
   } finally {
     stop()
+    Object.assign(globalThis, {
+      fetch: originalFetch,
+      window: originalWindow,
+    })
+  }
+})
+
+test('queues one catch-up refresh when a newer event arrives during an older snapshot request', async () => {
+  const originalFetch = globalThis.fetch
+  const originalWindow = globalThis.window
+  const originalUpdatedAt = proxyMetricsUpdatedAt.value
+  const originalEventAt = proxyMetricsLastEventAt.value
+  const oldSnapshotAt = '2026-08-11T02:01:00.000Z'
+  const intermediateSnapshotAt = '2026-08-11T02:02:00.000Z'
+  const newSnapshotAt = '2026-08-11T02:03:00.000Z'
+  let fetchCount = 0
+  let resolveOldSnapshot: ((response: Response) => void) | undefined
+
+  Object.assign(globalThis, {
+    fetch: async () => {
+      fetchCount += 1
+
+      if (fetchCount === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveOldSnapshot = resolve
+        })
+      }
+
+      return new Response(
+        JSON.stringify({ generatedAt: newSnapshotAt, nodes: {}, windowSeconds: 86_400 }),
+        { status: 200 },
+      )
+    },
+    window: globalThis,
+  })
+
+  proxyMetricsUpdatedAt.value = Date.parse('2026-08-11T02:00:00.000Z')
+  proxyMetricsLastEventAt.value = 0
+  const stop = startProxyMetricsLiveUpdates({ EventSourceConstructor: FakeEventSource })
+  const source = FakeEventSource.latest!
+
+  try {
+    const oldRequest = refreshProxyMetrics({ force: true })
+
+    source.emit('snapshot_ready', {
+      snapshotAt: intermediateSnapshotAt,
+      type: 'snapshot_ready',
+      windowSeconds: 86_400,
+    })
+    source.emit('snapshot_ready', {
+      snapshotAt: newSnapshotAt,
+      type: 'snapshot_ready',
+      windowSeconds: 86_400,
+    })
+    assert.equal(fetchCount, 1, 'the in-flight request should be shared, not duplicated')
+
+    resolveOldSnapshot?.(
+      new Response(
+        JSON.stringify({ generatedAt: oldSnapshotAt, nodes: {}, windowSeconds: 86_400 }),
+        { status: 200 },
+      ),
+    )
+    await oldRequest
+
+    for (
+      let attempt = 0;
+      attempt < 10 && proxyMetricsUpdatedAt.value !== Date.parse(newSnapshotAt);
+      attempt += 1
+    ) {
+      await new Promise((resolve) => setImmediate(resolve))
+    }
+
+    assert.equal(fetchCount, 2, 'a newer event should cause one coalesced catch-up request')
+    assert.equal(proxyMetricsUpdatedAt.value, Date.parse(newSnapshotAt))
+  } finally {
+    stop()
+    proxyMetricsUpdatedAt.value = originalUpdatedAt
+    proxyMetricsLastEventAt.value = originalEventAt
     Object.assign(globalThis, {
       fetch: originalFetch,
       window: originalWindow,

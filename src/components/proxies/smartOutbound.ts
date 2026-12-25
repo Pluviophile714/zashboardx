@@ -1,8 +1,11 @@
 import { activeConnections } from '@/assembly/connections'
 import { proxyMap } from '@/assembly/proxies'
 import { smartOrderMap, smartWeightsMap } from '@/assembly/proxies/smart'
-import { PROXY_TYPE } from '@/constant'
+import { getLatestProbeDelay } from '@/assembly/proxies/state'
+import { NOT_CONNECTED, PROXY_TYPE } from '@/constant'
 import { getConnectionChains, getConnectionStart } from '@/helper'
+import { resolveSmartFallbackSource } from '@/helper/smartLatencyFallback'
+import { getLatestProxyMetricsSample, proxyMetricsMap } from '@/store/proxyMetrics'
 
 export const getTopSmartNode = (groupName: string) => {
   const group = proxyMap.value[groupName]
@@ -58,4 +61,30 @@ export const getSmartOutbound = (groupName: string) => {
   if (group?.type.toLowerCase() !== PROXY_TYPE.Smart) return ''
 
   return getActiveConnectionOutbound(groupName) || getTopSmartNode(groupName)
+}
+
+export const getSmartFallbackSource = (name: string) =>
+  resolveSmartFallbackSource(
+    name,
+    proxyMap.value,
+    (groupName) => {
+      const group = proxyMap.value[groupName]
+      return Boolean(
+        proxyMetricsMap.value[groupName]?.sampleCount ||
+        group.history?.length ||
+        Object.values(group.extra ?? {}).some(({ history }) => history?.length),
+      )
+    },
+    getActiveConnectionOutbound,
+    getTopSmartNode,
+    (nodeName) =>
+      Boolean(proxyMetricsMap.value[nodeName]?.sampleCount) ||
+      getLatestProbeDelay(nodeName) !== undefined,
+  )
+
+export const getSmartFallbackDelay = (name: string) => {
+  const latest = getLatestProxyMetricsSample(name)
+  if (latest) return latest.success ? (latest.delay ?? NOT_CONNECTED) : NOT_CONNECTED
+  if (proxyMetricsMap.value[name]?.sampleCount) return NOT_CONNECTED
+  return getLatestProbeDelay(name)
 }

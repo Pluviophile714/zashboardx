@@ -32,10 +32,36 @@
             v-if="index > 0"
           />
           <span
+            v-if="browseable"
+            class="proxy-chain-node-wrap"
+            :class="{ 'proxy-chain-node-active': selected === chain }"
+          >
+            <button
+              type="button"
+              class="proxy-chain-node"
+              @click.stop="handleSelect(chain)"
+            >
+              <ProxyName
+                :name="chain"
+                :filter="filter"
+              />
+            </button>
+            <button
+              v-if="getDirectChildProxyGroups(chain).length"
+              type="button"
+              class="proxy-chain-branch-button"
+              :aria-label="t('browseChildGroups', { name: chain })"
+              :aria-expanded="branchParent === chain"
+              :title="t('browseChildGroups', { name: chain })"
+              @click.stop="emit('browse-children', chain)"
+            >
+              <ChevronDownIcon class="h-3.5 w-3.5" />
+            </button>
+          </span>
+          <span
+            v-else
             class="proxy-chain-node"
-            :class="{
-              'proxy-chain-node-active': selected === chain,
-            }"
+            :class="{ 'proxy-chain-node-active': selected === chain }"
             @click.stop="handleSelect(chain)"
           >
             <ProxyName
@@ -46,9 +72,9 @@
         </template>
         <template
           v-if="
+            showNowNode &&
             getNowProxyNodeName(proxy) &&
-            getNowProxyNodeName(proxy) !== proxyChains[proxyChains.length - 1] &&
-            showNowNode
+            getNowProxyNodeName(proxy) !== proxyChains[proxyChains.length - 1]
           "
         >
           <ChevronRightIcon class="proxy-chain-separator" />
@@ -79,14 +105,16 @@
 import { NOT_CONNECTED } from '@/constant'
 import { getColorForLatency } from '@/helper'
 import {
+  getDirectChildProxyGroups,
   getLatencyByName,
   getNowProxyNodeName,
   getProxyGroupChains,
   proxyMap,
 } from '@/assembly/proxies'
-import { ChevronRightIcon } from '@heroicons/vue/24/outline'
+import { ChevronDownIcon, ChevronRightIcon } from '@heroicons/vue/24/outline'
 import { computed, ref } from 'vue'
 import ProxyName from '../proxies/ProxyName.vue'
+import { useI18n } from 'vue-i18n'
 
 const props = withDefaults(
   defineProps<{
@@ -96,6 +124,9 @@ const props = withDefaults(
     showNowNode?: boolean
     showLatency?: boolean
     interactive?: boolean
+    path?: string[]
+    browseable?: boolean
+    branchParent?: string
     filter?: string
   }>(),
   {
@@ -104,16 +135,20 @@ const props = withDefaults(
     showNowNode: false,
     showLatency: false,
     interactive: true,
+    path: undefined,
+    browseable: false,
     filter: '',
   },
 )
 
 const emit = defineEmits<{
   (e: 'update:selected', value: string): void
+  (e: 'browse-children', value: string): void
 }>()
 
 const pathRef = ref<HTMLDivElement>()
-const proxyChains = computed(() => getProxyGroupChains(props.proxy))
+const { t } = useI18n()
+const proxyChains = computed(() => props.path ?? getProxyGroupChains(props.proxy))
 const proxyNode = computed(() => proxyMap.value[props.proxy])
 const latency = computed(() => getLatencyByName(props.proxy, props.proxy))
 const latencyColor = computed(() => getColorForLatency(Number(latency.value)))
@@ -157,6 +192,49 @@ const handleSelect = (chain: string) => {
   cursor: pointer;
   transition: all 0.2s cubic-bezier(0.32, 0.72, 0, 1);
   white-space: nowrap;
+}
+
+.proxy-chain-node-wrap {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  border-radius: 9999px;
+  transition: all 0.2s cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+.proxy-chain-node-wrap:hover {
+  background-color: color-mix(in srgb, var(--color-base-content) 8%, transparent);
+}
+
+.proxy-chain-node-wrap.proxy-chain-node-active {
+  background-color: var(--color-neutral);
+  color: var(--color-neutral-content);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.1);
+}
+
+.proxy-chain-node-wrap.proxy-chain-node-active:hover {
+  background-color: var(--color-neutral);
+}
+
+.proxy-chain-node-wrap .proxy-chain-node {
+  background: transparent;
+}
+
+.proxy-chain-branch-button {
+  display: inline-flex;
+  min-width: 2.25rem;
+  min-height: 2.25rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  color: currentColor;
+  opacity: 0.65;
+  cursor: pointer;
+}
+
+.proxy-chain-branch-button:hover {
+  background-color: color-mix(in srgb, currentColor 12%, transparent);
+  opacity: 1;
 }
 
 .proxy-chain-node:hover {

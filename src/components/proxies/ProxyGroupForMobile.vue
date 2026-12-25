@@ -44,7 +44,6 @@
           :now="proxyGroup.now"
           :render-proxies="renderProxies"
         />
-        <ProxyPenetrationSection :group-name="name" />
       </div>
     </PanelReveal>
   </div>
@@ -62,7 +61,6 @@ import { computed, onBeforeUnmount, ref, type CSSProperties } from 'vue'
 import ProxiesByProvider from './ProxiesByProvider.vue'
 import ProxiesContent from './ProxiesContent.vue'
 import ProxyGroupHeaderForMobile from './ProxyGroupHeaderForMobile.vue'
-import ProxyPenetrationSection from './ProxyPenetrationSection.vue'
 
 const props = defineProps<{ name: string }>()
 const proxyGroup = computed(() => proxyMap.value[props.name])

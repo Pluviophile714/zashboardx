@@ -127,6 +127,8 @@ export const createMockServer = async ({
   nodes = 60,
   connections = 300,
   providers: providerCount = 4,
+  metricsNodes = {},
+  smartWeights = {},
 } = {}) => {
   const fixture = buildFixture({ groups, nodes, connections, providers: providerCount })
   const { proxies, providers, nodeNames, activeConnections } = fixture
@@ -214,6 +216,19 @@ export const createMockServer = async ({
     if (pathname === '/providers/proxies') return json(res, { providers })
     if (pathname === '/providers/rules') return json(res, { providers: {} })
     if (pathname === '/rules') return json(res, { rules: [] })
+    if (pathname === '/group/weights') return json(res, { message: '', weights: smartWeights })
+    if (pathname === '/api/metrics/nodes') {
+      return json(res, {
+        windowSeconds: 86400,
+        generatedAt: new Date().toISOString(),
+        nodes: metricsNodes,
+      })
+    }
+    if (pathname === '/api/metrics/events') {
+      res.writeHead(200, { 'content-type': 'text/event-stream', ...CORS })
+      res.write(': mock metrics stream\n\n')
+      return
+    }
 
     // 单节点测速会更新内核里的 history,随后页面重新 GET /proxies 才能看到排序变化。
     // mock 也保留这个语义,否则只能测到请求成功,覆盖不到「测速后重排」这条真实链路。
