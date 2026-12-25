@@ -124,3 +124,56 @@ Opening `http://192.168.1.1:9090/ui` automatically connects to `http://192.168.1
 Saved backends and explicit URL backend parameters retain their existing behavior. Automatic same-origin detection does not override them.
 
 ### I code just for fun, not for money. If you really want to donate, please consider donating to [UNICEF](https://www.unicef.org/) to help hungry children.
+
+## ZashboardX Metrics 一键安装
+
+本项目提供可选的 Metrics 版，用于采集节点延迟、计算 24 小时可用率并保存 SQLite 历史数据。普通版仍可使用上面的单容器命令；Metrics 版会额外运行一个不对宿主机开放端口的小后端容器。
+
+### 环境要求
+
+- 可运行 Docker 的 Linux、OpenWrt、iStoreOS 或 NAS 主机。
+- Docker Engine 和 Docker Compose v2。
+- Metrics 小后端能够访问 Mihomo 的 `external-controller`。
+
+### 一键安装
+
+在 Docker 主机终端运行：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Pluviophile714/zashboardx-metrics-installer/master/scripts/install-metrics.sh | sh
+```
+
+按提示填写面板端口、Mihomo 控制器地址和可选密钥。安装器会创建网络、启动面板与 Metrics 两个容器，并将历史数据保存在 Docker 主机上。
+
+- [完整安装说明与自定义 Compose/macvlan 示例](https://github.com/Pluviophile714/zashboardx-metrics-installer#readme)
+- [Metrics 安装说明](https://github.com/Pluviophile714/zashboardx-metrics-installer/blob/master/docs/metrics-install.md)
+- [从普通版迁移到 Metrics 版](https://github.com/Pluviophile714/zashboardx-metrics-installer/blob/master/docs/metrics-migration.md)
+
+### 更新与关闭
+
+更新 Metrics 版：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Pluviophile714/zashboardx-metrics-installer/master/scripts/update-metrics.sh | sh
+```
+
+关闭 Metrics 版并保留历史数据：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Pluviophile714/zashboardx-metrics-installer/master/scripts/disable-metrics.sh | sh
+```
+
+只有明确需要永久删除历史数据时，才使用清除数据选项：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Pluviophile714/zashboardx-metrics-installer/master/scripts/disable-metrics.sh | sh -s -- --purge-data
+```
+
+Metrics 版使用以下镜像，均可匿名拉取：
+
+```text
+ghcr.io/pluviophile714/zashboardx:latest
+ghcr.io/pluviophile714/zashboardx:metrics-latest
+```
+
+控制器密钥保存在 Docker 主机本地的 `.env` 文件中。不要将密钥发布到 Issue、截图或公开配置文件。
