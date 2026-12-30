@@ -132,6 +132,7 @@ export const createMockServer = async ({
 } = {}) => {
   const fixture = buildFixture({ groups, nodes, connections, providers: providerCount })
   const { proxies, providers, nodeNames, activeConnections } = fixture
+  const proxySelections = []
 
   /*
    * 两个可在运行时改的开关,verify 会用到:
@@ -254,9 +255,11 @@ export const createMockServer = async ({
     if (pathname.startsWith('/proxies/') && req.method === 'PUT') {
       const groupName = decodeURIComponent(pathname.slice('/proxies/'.length))
       const { name } = await readBody(req)
+      proxySelections.push({ groupName, name })
 
       if (proxies[groupName] && name) {
         proxies[groupName].now = name
+        if (proxies[groupName].type === 'Fallback') proxies[groupName].fixed = name
       }
 
       return json(res, {})
@@ -320,6 +323,7 @@ export const createMockServer = async ({
 
   return {
     ...fixture,
+    proxySelections,
     url: `http://127.0.0.1:${actualPort}`,
     port: actualPort,
     close: () =>

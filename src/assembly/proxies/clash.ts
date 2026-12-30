@@ -117,22 +117,35 @@ export const fetchProxies = async () => {
 
 export const handlerProxySelect = async (proxyGroupName: string, proxyName: string) => {
   const proxyGroup = proxyMap.value[proxyGroupName]
+  const groupType = proxyGroup.type.toLowerCase()
+  const isFallback = groupType === PROXY_TYPE.Fallback
 
-  if (proxyGroup.type.toLowerCase() === PROXY_TYPE.LoadBalance) return
-  if (proxyGroup.now === proxyName) {
+  if (groupType === PROXY_TYPE.LoadBalance) return
+  const isAlreadySelected = (group?: Proxy) =>
+    group?.now === proxyName && (!isFallback || group.fixed === proxyName)
+
+  if (isAlreadySelected(proxyGroup)) {
     await fetchProxies()
-    if (proxyGroup.now === proxyName) return
+    const currentGroup = proxyMap.value[proxyGroupName]
+    if (!currentGroup || isAlreadySelected(currentGroup)) return
   }
 
+  const previousName = proxyMap.value[proxyGroupName].now
   await selectProxyAPI(proxyGroupName, proxyName)
-  proxyMap.value[proxyGroupName].now = proxyName
+  if (isFallback) {
+    await fetchProxies()
+  } else {
+    proxyMap.value[proxyGroupName].now = proxyName
+  }
 
-  if (automaticDisconnection.value) {
+  const fallbackChanged =
+    previousName !== proxyName && proxyMap.value[proxyGroupName]?.now === proxyName
+  if (automaticDisconnection.value && (!isFallback || fallbackChanged)) {
     activeConnections.value
       .filter((c) => getConnectionChains(c).includes(proxyGroupName))
       .forEach((c) => disconnectById(c.id))
   }
-  fetchProxies()
+  if (!isFallback) void fetchProxies()
 }
 
 const getProviderNameByProxy = (proxyName: string) => {

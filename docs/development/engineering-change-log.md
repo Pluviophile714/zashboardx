@@ -709,3 +709,18 @@ R5S CPU, disk I/O, and the live chart behavior still need deployment-side checks
   frontend helper tests passed (170/170), targeted ESLint, type check,
   production build, and proxy-page browser verification (14/14) passed.
   Local changes only; not committed, pushed, or deployed.
+
+### Follow-up: Separate Fallback member selection from browsing
+
+- In the chain dialog, clicking a child group card under Fallback selects the
+  group itself as a member of its parent. Its arrow still opens the child
+  without changing any selection. The explicit branch switch also supports
+  Fallback, including hidden child groups.
+- Use the existing Mihomo selection API and read back its route and lock
+  state. Clicking the current automatic member still sends a lock request;
+  locking it does not disconnect existing connections. No Smart member is
+  changed when its parent is locked to the Smart group.
+- Browser checks with a mock core passed at 1280px and 390px with exactly
+  one write to the parent and no writes while browsing. Frontend helper tests
+  (171), targeted ESLint, type check, production build and the existing proxy
+  page browser checks (14/14) passed. No live routes or Metrics were changed.

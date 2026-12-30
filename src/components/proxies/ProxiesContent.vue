@@ -65,6 +65,7 @@ const handleNodeClick = (nodeName: string) => {
     parentType.value,
     isChildGroup(nodeName),
     Boolean(props.browseOnly),
+    props.allowBranchSelection,
   )
   if (action === 'drill') {
     emit('drill-into', nodeName)

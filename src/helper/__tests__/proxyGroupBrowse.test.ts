@@ -8,9 +8,15 @@ import {
   resolveProxyGroupBrowseAction,
 } from '../proxyGroupBrowse.ts'
 
-test('a child group under an automatic group opens for browsing', () => {
-  assert.equal(resolveProxyGroupBrowseAction('Fallback', true, false), 'drill')
+test('a child group under Smart or other automatic groups still opens for browsing', () => {
   assert.equal(resolveProxyGroupBrowseAction('Smart', true, false), 'drill')
+  assert.equal(resolveProxyGroupBrowseAction('URLTest', true, false), 'drill')
+})
+
+test('a Fallback member group can be selected without drilling into it', () => {
+  assert.equal(resolveProxyGroupBrowseAction('Fallback', true, false), 'select')
+  assert.equal(resolveProxyGroupBrowseAction('Fallback', true, true, true), 'select')
+  assert.equal(resolveProxyGroupBrowseAction('Fallback', true, true, false), 'drill')
 })
 
 test('selector group clicks select the live member unless the branch is view-only', () => {

@@ -4,9 +4,14 @@ export const resolveProxyGroupBrowseAction = (
   parentType: string | undefined,
   isGroup: boolean,
   browseOnly: boolean,
+  allowBranchSelection = false,
 ): ProxyGroupBrowseAction => {
+  const type = parentType?.toLowerCase()
+  if (isGroup && type === 'fallback' && (!browseOnly || allowBranchSelection)) {
+    return 'select'
+  }
   if (browseOnly) return isGroup ? 'drill' : 'ignore'
-  if (isGroup && parentType?.toLowerCase() !== 'selector') return 'drill'
+  if (isGroup && type !== 'selector') return 'drill'
   return 'select'
 }
 

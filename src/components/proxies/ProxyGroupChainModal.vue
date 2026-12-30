@@ -142,11 +142,17 @@ const browseInto = (parentName: string, childName: string) => {
 const drillInto = (childName: string) => browseInto(selectedProxy.value, childName)
 
 const firstDivergence = computed(() => getFirstPathDivergence(browsePath.value, currentPath.value))
-const canSwitchToBranch = computed(
-  () =>
-    firstDivergence.value &&
-    proxyMap.value[firstDivergence.value.parent]?.type.toLowerCase() === PROXY_TYPE.Selector,
-)
+const canSwitchToBranch = computed(() => {
+  const divergence = firstDivergence.value
+  if (!divergence) return false
+
+  const parent = proxyMap.value[divergence.parent]
+  const type = parent?.type.toLowerCase()
+  return (
+    (type === PROXY_TYPE.Selector || type === PROXY_TYPE.Fallback) &&
+    Boolean(parent?.all?.includes(divergence.child))
+  )
+})
 
 const switchToBranch = async () => {
   if (!canSwitchToBranch.value || !firstDivergence.value) return
