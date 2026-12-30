@@ -5,7 +5,7 @@ import { NOT_CONNECTED } from '@/constant'
 import { notifyRequestError } from '@/helper/request-error'
 import type { Proxy } from '@/types'
 import * as clash from './clash'
-import { getHistoryByName, getTestUrl, proxyMap } from './state'
+import { getIndependentTestUrl, getProbeHistory, proxyMap } from './state'
 export { flushSmartGroupWeights, proxyProviderHealthCheck, updateProxyProvider } from './actions'
 export {
   smartLossMetricsByNameMap,
@@ -40,18 +40,16 @@ const latencyHistoryCache = useStorage<Record<string, Proxy['history']>>(
   {},
 )
 
-const getLatencyHistoryCacheKey = (proxyName: string, groupName?: string) => {
-  return `${proxyName}\n${getTestUrl(groupName)}`
+const getDisplayHistorySource = (proxyName: string, groupName?: string) => {
+  const probe = getProbeHistory(proxyName, groupName)
+  const name = probe?.name ?? proxyName
+  const url = probe?.url ?? getIndependentTestUrl(groupName)?.url ?? ''
+  return { key: `${name}\n${url}`, history: probe?.history ?? [] }
 }
 
 export const hasDisplayHistoryByName = (proxyName: string, groupName?: string) => {
-  const cachedHistory = latencyHistoryCache.value[getLatencyHistoryCacheKey(proxyName, groupName)]
-
-  if (cachedHistory?.length) {
-    return true
-  }
-
-  return !!getHistoryByName(proxyName, groupName)?.length
+  const { key, history } = getDisplayHistorySource(proxyName, groupName)
+  return Boolean(history.length || latencyHistoryCache.value[key]?.length)
 }
 
 const coalesceLatencyHistory = (history: Proxy['history']) => {
@@ -82,9 +80,8 @@ const coalesceLatencyHistory = (history: Proxy['history']) => {
 }
 
 export const getDisplayHistoryByName = (proxyName: string, groupName?: string, limit = 30) => {
-  const key = getLatencyHistoryCacheKey(proxyName, groupName)
+  const { key, history: currentHistory } = getDisplayHistorySource(proxyName, groupName)
   const cachedHistory = latencyHistoryCache.value[key] ?? []
-  const currentHistory = getHistoryByName(proxyName, groupName) ?? []
 
   if (!currentHistory.length) {
     return cachedHistory.slice(-limit)

@@ -1,7 +1,12 @@
 import { activeConnections } from '@/assembly/connections'
-import { getNowProxyNodeName, proxyMap } from '@/assembly/proxies'
 import { smartOrderMap, smartWeightsMap } from '@/assembly/proxies/smart'
-import { getLatestProbeDelay } from '@/assembly/proxies/state'
+import {
+  getIndependentTestUrl,
+  getProbeHistory,
+  getSelectedProxyPath,
+  isProxyAvailabilityTracked,
+  proxyMap,
+} from '@/assembly/proxies/state'
 import { NOT_CONNECTED, PROXY_TYPE } from '@/constant'
 import { getConnectionChains, getConnectionStart } from '@/helper'
 import { getProxyMetricsCandidateNames } from '@/helper/proxyMetricsCandidates'
@@ -64,49 +69,81 @@ export const getSmartOutbound = (groupName: string) => {
   return getActiveConnectionOutbound(groupName) || getTopSmartNode(groupName)
 }
 
-export const getSmartFallbackSource = (name: string) =>
-  resolveSmartFallbackSource(
+const getMetricsDelay = (name: string, url?: string) => {
+  if (!isProxyAvailabilityTracked(name)) return
+  const latest = getLatestProxyMetricsSample(name, url)
+  if (latest) return latest.success ? (latest.delay ?? NOT_CONNECTED) : NOT_CONNECTED
+
+  // Summary delays aren't tied to a URL and lastDelay is the last successful probe.
+  if (url) return
+  const metrics = proxyMetricsMap.value[name]
+  if (!metrics?.sampleCount) return
+  if (metrics.lastSampleAt && metrics.lastSampleAt === metrics.lastFailureAt) return NOT_CONNECTED
+  return metrics.lastDelay ?? NOT_CONNECTED
+}
+
+const getScopedDelay = (name: string, groupName?: string) => {
+  const testUrl = getIndependentTestUrl(groupName)
+  const probe = getProbeHistory(name, groupName)
+  const delay =
+    probe && isProxyAvailabilityTracked(probe.name) ? probe.history?.at(-1)?.delay : undefined
+  return { delay, name: probe?.name, exact: testUrl && probe?.url === testUrl.url }
+}
+
+export const getSmartFallbackSource = (name: string, groupName?: string) => {
+  const testUrl = getIndependentTestUrl(groupName)
+  const url = testUrl?.strict ? testUrl.url : undefined
+  return resolveSmartFallbackSource(
     name,
     proxyMap.value,
-    (groupName) => {
-      const group = proxyMap.value[groupName]
-      return Boolean(
-        proxyMetricsMap.value[groupName]?.sampleCount ||
-        group.history?.length ||
-        Object.values(group.extra ?? {}).some(({ history }) => history?.length),
-      )
+    (smartName) => {
+      const group = proxyMap.value[smartName]
+      if (getMetricsDelay(smartName, url) !== undefined || (!url && group.history?.length))
+        return true
+      const probe = getScopedDelay(smartName, groupName)
+      return probe.name === smartName && probe.delay !== undefined
     },
     getActiveConnectionOutbound,
     getTopSmartNode,
     (nodeName) =>
-      Boolean(proxyMetricsMap.value[nodeName]?.sampleCount) ||
-      getLatestProbeDelay(nodeName) !== undefined,
+      isProxyAvailabilityTracked(nodeName) &&
+      (getMetricsDelay(nodeName, url) !== undefined ||
+        getScopedDelay(nodeName, groupName).delay !== undefined),
   )
-
-export const getSmartFallbackDelay = (name: string) => {
-  const latest = getLatestProxyMetricsSample(name)
-  if (latest) return latest.success ? (latest.delay ?? NOT_CONNECTED) : NOT_CONNECTED
-  if (proxyMetricsMap.value[name]?.sampleCount) return NOT_CONNECTED
-  return getLatestProbeDelay(name)
 }
 
-export const getProxyGroupMetricsLatency = (name: string) => {
-  const smartSource = getSmartFallbackSource(name)
-  const resolvedName = getNowProxyNodeName(name)
-  const smartOutbound = getSmartOutbound(resolvedName || name) || getSmartOutbound(name)
-  const candidates = smartSource
-    ? [smartSource.name]
-    : getProxyMetricsCandidateNames(proxyMap.value, name, smartOutbound, resolvedName)
-  const sourceName =
-    candidates.find((candidate) => proxyMetricsMap.value[candidate]) ?? candidates[0]
+export const getProxyDisplayLatency = (name: string, groupName?: string) => {
+  if (!name || !isProxyAvailabilityTracked(name)) return
+  const probe = getScopedDelay(name, groupName)
+  if (probe.exact && probe.delay !== undefined) return { delay: probe.delay }
 
-  if (!sourceName) return undefined
+  const testUrl = getIndependentTestUrl(groupName)
+  const url = testUrl?.strict ? testUrl.url : undefined
+  const smartSource = getSmartFallbackSource(name, groupName)
+  if (smartSource) {
+    const fallback = getScopedDelay(smartSource.name, groupName)
+    const delay = fallback.exact
+      ? fallback.delay
+      : (getMetricsDelay(smartSource.name, url) ?? fallback.delay)
+    if (delay !== undefined) return { delay, smartSource }
+  }
 
-  const latest = getLatestProxyMetricsSample(sourceName)
-  if (latest) return latest.success ? (latest.delay ?? NOT_CONNECTED) : NOT_CONNECTED
+  const path = getSelectedProxyPath(name)
+  const smart = path.find((proxy) => proxy.type.toLowerCase() === PROXY_TYPE.Smart)
+  const candidates = getProxyMetricsCandidateNames(
+    proxyMap.value,
+    smart?.name ?? name,
+    '',
+    path.at(-1)?.name ?? name,
+  )
+  for (const candidate of candidates) {
+    const delay = getMetricsDelay(candidate, url)
+    if (delay !== undefined) return { delay }
+    if (candidate === smart?.name && !url) {
+      const ownDelay = probe.name === candidate ? probe.delay : smart.history?.at(-1)?.delay
+      if (ownDelay !== undefined) return { delay: ownDelay }
+    }
+  }
 
-  const metrics = proxyMetricsMap.value[sourceName]
-  if (!metrics) return undefined
-
-  return metrics.sampleCount ? (metrics.lastDelay ?? NOT_CONNECTED) : undefined
+  return probe.delay === undefined ? undefined : { delay: probe.delay }
 }

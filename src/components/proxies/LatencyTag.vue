@@ -33,12 +33,13 @@ import { NOT_CONNECTED } from '@/constant'
 import { getColorForLatency } from '@/helper'
 import { useTooltip } from '@/composables/use-tooltip'
 import { getHistoryByName, getLatencyByName } from '@/assembly/proxies'
+import { isProxyAvailabilityTracked } from '@/assembly/proxies/state'
 import { BoltIcon } from '@heroicons/vue/24/outline'
 import { CountUp } from 'countup.js'
 import dayjs from 'dayjs'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { getSmartFallbackDelay, getSmartFallbackSource } from './smartOutbound'
+import { getProxyDisplayLatency } from './smartOutbound'
 
 const { showTip } = useTooltip()
 const handlerHistoryTip = (e: Event) => {
@@ -77,28 +78,18 @@ const props = defineProps<{
   loading?: boolean
   groupName?: string
   disableHistoryTip?: boolean
-  latencyOverride?: number | null
-  latencySourceLabel?: string
-  smartFallback?: boolean
 }>()
 const { t } = useI18n()
 const latencyRef = ref<HTMLElement | null>(null)
-const primaryLatency = computed(() =>
-  props.latencyOverride !== undefined
-    ? (props.latencyOverride ?? NOT_CONNECTED)
-    : getLatencyByName(props.name ?? '', props.groupName),
-)
-const fallback = computed(() => {
-  if (!props.smartFallback || !props.name || primaryLatency.value > NOT_CONNECTED) return
-  return getSmartFallbackSource(props.name)
-})
+const displayLatency = computed(() => getProxyDisplayLatency(props.name ?? '', props.groupName))
 const latency = computed(() => {
-  const source = fallback.value
-  return (source && getSmartFallbackDelay(source.name)) ?? primaryLatency.value
+  if (props.name && !isProxyAvailabilityTracked(props.name)) {
+    return getLatencyByName(props.name, props.groupName)
+  }
+  return displayLatency.value?.delay ?? NOT_CONNECTED
 })
 const fallbackLabel = computed(() => {
-  if (props.latencySourceLabel) return props.latencySourceLabel
-  const result = fallback.value
+  const result = displayLatency.value?.smartSource
   if (!result) return
   return t(result.source === 'active' ? 'smartMetricsActive' : 'smartMetricsRecommended', {
     name: result.name,

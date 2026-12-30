@@ -1,4 +1,6 @@
-import { latencyMapOf, smartOrderMap, type LatencyMap } from '@/assembly/proxies'
+import { smartOrderMap, type LatencyMap } from '@/assembly/proxies'
+import { isProxyAvailabilityTracked } from '@/assembly/proxies/state'
+import { getProxyDisplayLatency } from '@/components/proxies/smartOutbound'
 import { NOT_CONNECTED, PROXY_SORT_TYPE } from '@/constant'
 import { isProxyGroup } from '@/helper'
 import {
@@ -15,7 +17,16 @@ import {
 import { computed, type ComputedRef } from 'vue'
 
 export function useRenderProxyList(proxies: ComputedRef<string[]>, groupName?: string) {
-  const latencyMap = latencyMapOf(groupName)
+  const latencyMap = computed(() => {
+    const latencies: LatencyMap = new Map()
+    for (const name of proxies.value) {
+      if (isProxyAvailabilityTracked(name)) {
+        const delay = getProxyDisplayLatency(name, groupName)?.delay
+        latencies.set(name, delay !== undefined && delay > NOT_CONNECTED ? delay : NOT_CONNECTED)
+      }
+    }
+    return latencies
+  })
 
   const renderProxies = computed(() => {
     const filtered = filterProxies(proxies.value, groupName, latencyMap.value)
@@ -28,15 +39,15 @@ export function useRenderProxyList(proxies: ComputedRef<string[]>, groupName?: s
     let available = 0
 
     for (const proxy of renderProxies.value) {
-      if ((latencies.get(proxy) ?? NOT_CONNECTED) !== NOT_CONNECTED) {
+      if ((latencies.get(proxy) ?? NOT_CONNECTED) > NOT_CONNECTED) {
         available++
       }
     }
 
-    return `${available}/${proxies.value.length}`
+    return `${available}/${latencies.size}`
   })
 
-  return { renderProxies, proxiesCount }
+  return { renderProxies, proxiesCount, latencyMap }
 }
 
 const filterProxies = (
@@ -47,9 +58,7 @@ const filterProxies = (
   let result = proxies
 
   if (hideUnavailableProxies.value) {
-    result = result.filter(
-      (name) => isProxyGroup(name) || (latencyMap.get(name) ?? NOT_CONNECTED) > NOT_CONNECTED,
-    )
+    result = result.filter((name) => isProxyGroup(name) || latencyMap.get(name) !== NOT_CONNECTED)
   }
 
   if (isProxyNodeSearchMode.value && proxySearchKeyword.value) {
@@ -80,7 +89,15 @@ const sortProxies = (proxies: string[], groupName: string | undefined, latencyMa
     ;(isProxyGroup(proxy) ? groups : nodes).push(proxy)
   })
 
-  const sortFunc = getSortFunc(proxySortType.value, latencyMap)
+  const sortType = proxySortType.value
+  const sortFunc = getSortFunc(sortType, latencyMap)
+  if (sortType === PROXY_SORT_TYPE.LATENCY_ASC || sortType === PROXY_SORT_TYPE.LATENCY_DESC) {
+    const measuredGroups = groups.filter((name) => latencyMap.has(name)).sort(sortFunc)
+    let next = 0
+    return groups
+      .map((name) => (latencyMap.has(name) ? measuredGroups[next++] : name))
+      .concat(nodes.sort(sortFunc))
+  }
   return groups.concat(nodes.sort(sortFunc))
 }
 
@@ -96,7 +113,7 @@ const getSortFunc = (sortType: PROXY_SORT_TYPE, latencyMap: LatencyMap) => {
   const latencyFor = (name: string) => {
     const latency = latencyMap.get(name) ?? NOT_CONNECTED
 
-    return latency === NOT_CONNECTED ? Infinity : latency
+    return latency > NOT_CONNECTED ? latency : Infinity
   }
   switch (sortType) {
     case PROXY_SORT_TYPE.NAME_ASC:

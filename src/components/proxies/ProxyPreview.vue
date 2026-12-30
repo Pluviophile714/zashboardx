@@ -56,7 +56,7 @@
 import { NOT_CONNECTED, PROXY_PREVIEW_TYPE } from '@/constant'
 import { getColorForLatency } from '@/helper'
 import { useTooltip } from '@/composables/use-tooltip'
-import { latencyMapOf } from '@/assembly/proxies'
+import type { LatencyMap } from '@/assembly/proxies'
 import { lowLatency, mediumLatency, proxyPreviewType } from '@/store/settings'
 import { useElementSize } from '@vueuse/core'
 import { computed, ref } from 'vue'
@@ -64,15 +64,22 @@ import { computed, ref } from 'vue'
 const props = defineProps<{
   nodes: string[]
   now?: string
-  groupName?: string
+  latencyMap: LatencyMap
 }>()
 
 const { showTip } = useTooltip()
 const previewRef = ref<HTMLElement | null>(null)
 const { width } = useElementSize(previewRef)
 
+const nodesLatency = computed(() =>
+  props.nodes.flatMap((name) => {
+    const latency = props.latencyMap.get(name)
+    return latency === undefined ? [] : [{ name, latency }]
+  }),
+)
+
 const widthEnough = computed(() => {
-  return width.value > 16 * props.nodes.length
+  return width.value > 16 * nodesLatency.value.length
 })
 
 const makeTippy = (e: Event, node: { name: string; latency: number }) => {
@@ -82,7 +89,7 @@ const makeTippy = (e: Event, node: { name: string; latency: number }) => {
   name.textContent = node.name
   tag.append(name)
 
-  if (node.latency !== NOT_CONNECTED) {
+  if (node.latency > NOT_CONNECTED) {
     const latency = document.createElement('div')
 
     latency.textContent = `${node.latency}ms`
@@ -95,11 +102,12 @@ const makeTippy = (e: Event, node: { name: string; latency: number }) => {
 }
 
 const getPreviewWidth = (count: number) => {
-  if (!props.nodes.length) {
+  const total = nodesLatency.value.length
+  if (!total) {
     return '0%'
   }
 
-  return `${(count * 100) / props.nodes.length}%`
+  return `${(count * 100) / total}%`
 }
 
 const showDots = computed(() => {
@@ -109,20 +117,8 @@ const showDots = computed(() => {
   )
 })
 
-const latencyMap = latencyMapOf(() => props.groupName)
-const latencyList = computed(() =>
-  props.nodes.map((name) => latencyMap.value.get(name) ?? NOT_CONNECTED),
-)
-
-const nodesLatency = computed(() => {
-  if (!showDots.value) {
-    return []
-  }
-
-  return props.nodes.map((name, index) => ({ name, latency: latencyList.value[index] }))
-})
 const getBgColor = (latency: number) => {
-  if (latency === NOT_CONNECTED) {
+  if (latency <= NOT_CONNECTED) {
     return 'bg-base-content/60'
   } else if (latency < lowLatency.value) {
     return 'bg-success'
@@ -136,8 +132,8 @@ const getBgColor = (latency: number) => {
 const latencyCounts = computed(() => {
   const counts = { good: 0, medium: 0, bad: 0, notConnected: 0 }
 
-  for (const latency of latencyList.value) {
-    if (latency === NOT_CONNECTED) {
+  for (const { latency } of nodesLatency.value) {
+    if (latency <= NOT_CONNECTED) {
       counts.notConnected++
     } else if (latency < lowLatency.value) {
       counts.good++

@@ -55,8 +55,6 @@
           :name="node.name"
           :loading="isLatencyTesting"
           :group-name="groupName"
-          :latency-override="cardLatencyOverride"
-          :latency-source-label="smartMetricsSourceLabel"
           :disable-history-tip="true"
           @click.stop="handlerLatencyTest"
           @pointerenter.stop="handlerLatencyDetailsTip"
@@ -176,7 +174,7 @@ import {
   type LatencyTimelineChartState,
 } from './latencyTimelineChart'
 import ProxyIcon from './ProxyIcon.vue'
-import { getSmartFallbackDelay, getSmartFallbackSource, getSmartOutbound } from './smartOutbound'
+import { getSmartFallbackSource, getSmartOutbound } from './smartOutbound'
 
 const LATENCY_DETAIL_SEGMENTS = 30
 const LATENCY_BAR_SEGMENTS = LATENCY_DETAIL_SEGMENTS
@@ -696,24 +694,6 @@ watch(
   },
   { immediate: true },
 )
-
-const cardLatencyOverride = computed(() => {
-  const resolution = getSharedMetricsResolution()
-
-  const latest = getR5sLatencySamples()?.samples.at(-1)
-
-  if (latest) {
-    return latest.success && latest.delay !== null ? latest.delay : NOT_CONNECTED
-  }
-
-  if (resolution) {
-    return NOT_CONNECTED
-  }
-
-  if (smartMetricsSource.value) return getSmartFallbackDelay(smartMetricsSource.value.name)
-
-  return getHistoryByName(props.name, props.groupName)?.at(-1)?.delay
-})
 
 const isLatencyTimelineSnapshotCurrent = (
   sourceName: string,

@@ -291,10 +291,17 @@ export const getProxyMetricsSamplesCacheKey = (
   limit = 30,
 ) => `${metricsWindow}\n${limit}\n${nodeName}`
 
-export const getLatestProxyMetricsSample = (nodeName: string) =>
-  proxyMetricsSamplesMap.value[
-    getProxyMetricsSamplesCacheKey(nodeName, SHARED_RAW_SAMPLES_WINDOW, SHARED_RAW_SAMPLES_LIMIT)
-  ]?.at(-1)
+export const getLatestProxyMetricsSample = (nodeName: string, testUrl?: string) => {
+  const samples =
+    proxyMetricsSamplesMap.value[
+      getProxyMetricsSamplesCacheKey(nodeName, SHARED_RAW_SAMPLES_WINDOW, SHARED_RAW_SAMPLES_LIMIT)
+    ]
+  if (!testUrl) return samples?.at(-1)
+  if (!samples) return
+  for (let index = samples.length - 1; index >= 0; index--) {
+    if (samples[index].testUrl === testUrl) return samples[index]
+  }
+}
 
 export const getProxyMetricsSamplesSnapshotAt = (
   nodeName: string,

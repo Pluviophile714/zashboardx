@@ -4,22 +4,18 @@ import test from 'node:test'
 
 const readSource = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8')
 
-const smartOutbound = readSource('../../components/proxies/smartOutbound.ts')
+const latencyTag = readSource('../../components/proxies/LatencyTag.vue')
 const desktopHeader = readSource('../../components/proxies/ProxyGroupHeader.vue')
 const mobileHeader = readSource('../../components/proxies/ProxyGroupHeaderForMobile.vue')
-const nodeCard = readSource('../../components/proxies/ProxyNodeCard.vue')
+const renderList = readSource('../../composables/use-render-proxy-list.ts')
 
 test('desktop and mobile group headers use the shared Metrics latency resolution', () => {
-  assert.match(desktopHeader, /getProxyGroupMetricsLatency\(proxyGroup\.value\.now\)/)
-  assert.match(mobileHeader, /getProxyGroupMetricsLatency\(proxyGroup\.value\.now\)/)
-  assert.match(desktopHeader, /:latency-override="currentMetricsLatency"/)
-  assert.match(mobileHeader, /:latency-override="currentMetricsLatency"/)
+  for (const header of [desktopHeader, mobileHeader]) {
+    assert.match(header, /<LatencyTag[^>]*:name="proxyGroup.now"[^>]*:group-name="proxyGroup.name"/)
+  }
 })
 
-test('group headers resolve the same Metrics source and latest sample as node cards', () => {
-  assert.match(smartOutbound, /getProxyMetricsCandidateNames\(/)
-  assert.match(smartOutbound, /getLatestProxyMetricsSample\(sourceName\)/)
-  assert.match(smartOutbound, /proxyMetricsMap\.value\[sourceName\]/)
-  assert.match(nodeCard, /getR5sLatencySamples\(\)\?\.samples\.at\(-1\)/)
-  assert.doesNotMatch(nodeCard, /getLatencyByName\(sampleSourceName/)
+test('latency tags and proxy list availability share the same resolver', () => {
+  assert.match(latencyTag, /getProxyDisplayLatency\(props.name \?\? '', props.groupName\)/)
+  assert.match(renderList, /getProxyDisplayLatency\(name, groupName\)/)
 })

@@ -9,7 +9,6 @@ import { independentLatencyTest, IPv6test, speedtestMode, speedtestTimeout } fro
 import pLimit from 'p-limit'
 import { fetchProxies } from './actions'
 import {
-  getHistoryByName,
   getLatencyByName,
   getNowProxyNodeName,
   getProviderNameByProxy,
@@ -18,6 +17,7 @@ import {
   isLatencyTestable,
   proxyGroupList,
   proxyMap,
+  recordProxyLatency,
   speedtestUrlWithDefault,
 } from './state'
 
@@ -75,15 +75,6 @@ export const proxyLatencyTest = async (
   }
 }
 
-const setHistory = (proxyName: string, delay: number, groupName?: string) => {
-  const history = getHistoryByName(proxyName, groupName)
-
-  history.push({
-    time: new Date().toISOString(),
-    delay,
-  })
-}
-
 const TIP_KEY = 'testLatencyOneByOneWithTip'
 const limiter = pLimit(5)
 
@@ -107,10 +98,10 @@ const testLatencyOneByOneWithTip = async (
             Math.min(2000, speedtestTimeout.value),
           )
 
-          setHistory(name, delay, groupName)
+          recordProxyLatency(name, delay, new Date().toISOString(), url, groupName)
         } catch {
           testFailed++
-          setHistory(name, NOT_CONNECTED, groupName)
+          recordProxyLatency(name, NOT_CONNECTED, new Date().toISOString(), url, groupName)
         } finally {
           testDone++
           showNotification({

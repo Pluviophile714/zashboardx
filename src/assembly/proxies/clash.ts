@@ -28,14 +28,14 @@ import { last } from 'lodash'
 import pLimit from 'p-limit'
 import { initSmartWeights } from './smart'
 import {
-  getHistoryByName,
-  getLatencyByName,
   getNowProxyNodeName,
   getTestUrl,
   IPv6Map,
+  isProxyAvailabilityTracked,
   proxyGroupList,
   proxyMap,
   proxyProviederList,
+  recordProxyLatency,
   speedtestUrlWithDefault,
 } from './state'
 
@@ -256,15 +256,9 @@ export const proxyLatencyTest = async (
   }
 }
 
-const setHistory = (proxyName: string, delay: number, url = speedtestUrlWithDefault.value) => {
-  const history = getHistoryByName(proxyName)
-  const now = new Date()
-  const timestamp = now.toISOString()
-
-  history.push({
-    time: timestamp,
-    delay,
-  })
+const setHistory = (proxyName: string, delay: number, url: string, groupName?: string) => {
+  const timestamp = new Date().toISOString()
+  recordProxyLatency(proxyName, delay, timestamp, url, groupName)
   postFrontendLatencySample(proxyName, url, delay, timestamp)
 }
 
@@ -274,6 +268,7 @@ const testLatencyOneByOneWithTip = async (
   proxyGroupName: string,
   nodes: string[],
   url = speedtestUrlWithDefault.value,
+  groupName?: string,
 ) => {
   const total = nodes.length
   let testDone = 0
@@ -282,14 +277,13 @@ const testLatencyOneByOneWithTip = async (
   await Promise.allSettled(
     nodes.map((name) =>
       limiter(async () => {
-        const res = await latencyTestForSingle(name, url, Math.min(2000, speedtestTimeout.value))
-
-        if (res.status !== 200) {
-          testFailed++
-          setHistory(name, NOT_CONNECTED, url)
-        } else {
-          setHistory(name, res.data.delay, url)
-        }
+        const delay = await latencyTestForSingle(name, url, Math.min(2000, speedtestTimeout.value))
+          .then((res) =>
+            res.status === 200 && res.data.delay > NOT_CONNECTED ? res.data.delay : NOT_CONNECTED,
+          )
+          .catch(() => NOT_CONNECTED)
+        if (delay === NOT_CONNECTED) testFailed++
+        setHistory(name, delay, url, groupName)
         testDone++
         showNotification({
           content: 'testFinishedTip',
@@ -321,7 +315,7 @@ const testLatencyOneByOneWithTip = async (
 
 export const proxyGroupLatencyTest = async (proxyGroupName: string) => {
   const proxyNode = proxyMap.value[proxyGroupName]
-  const all = proxyNode.all ?? []
+  const all = (proxyNode.all ?? []).filter(isProxyAvailabilityTracked)
   const url = getTestUrl(proxyGroupName)
 
   if (
@@ -333,7 +327,7 @@ export const proxyGroupLatencyTest = async (proxyGroupName: string) => {
     if (proxyNode.fixed) {
       deleteFixedProxyAPI(proxyGroupName)
     }
-    return testLatencyOneByOneWithTip(proxyGroupName, all, url)
+    return testLatencyOneByOneWithTip(proxyGroupName, all, url, proxyGroupName)
   }
 
   const timeout = Math.max(5000, speedtestTimeout.value)
@@ -360,9 +354,7 @@ export const proxyGroupLatencyTest = async (proxyGroupName: string) => {
   await fetchProxies()
 
   const total = all.length
-  const testFailed = all.filter(
-    (name) => getLatencyByName(name, proxyGroupName) === NOT_CONNECTED,
-  ).length
+  const testFailed = all.filter((name) => !(latencyResult[name] > NOT_CONNECTED)).length
 
   showNotification({
     content: 'testFinishedResultTip',

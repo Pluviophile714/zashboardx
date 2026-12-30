@@ -979,20 +979,11 @@ test('derives latest latency, recent 10, recent 30, and the 1h chart from one sh
   )
 })
 
-test('uses the shared R5S latest sample for the first-level latency tag', () => {
-  assert.match(proxyNodeCardSource, /<LatencyTag[\s\S]*:latency-override="cardLatencyOverride"/)
-
-  const overrideSourceStart = proxyNodeCardSource.indexOf('const cardLatencyOverride = computed')
-  const overrideSourceEnd = proxyNodeCardSource.indexOf(
-    'const getLatencyTimelineChartState =',
-    overrideSourceStart,
+test('passes the node and its group context to the shared latency tag', () => {
+  assert.match(
+    proxyNodeCardSource,
+    /<LatencyTag[^>]*:name="node\.name"[^>]*:group-name="groupName"/,
   )
-  const overrideSource = proxyNodeCardSource.slice(overrideSourceStart, overrideSourceEnd)
-
-  assert.match(overrideSource, /getR5sLatencySamples\(\)\?\.samples\.at\(-1\)/)
-  assert.match(overrideSource, /latest\.success && latest\.delay !== null/)
-  assert.doesNotMatch(overrideSource, /metrics\.lastDelay/)
-  assert.match(overrideSource, /return NOT_CONNECTED/)
 })
 
 test('does not fall back to local or detail history while the shared R5S snapshot is warming up', () => {

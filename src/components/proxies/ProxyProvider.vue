@@ -59,7 +59,10 @@
       </div>
     </template>
     <template v-slot:preview>
-      <ProxyPreview :nodes="renderProxies" />
+      <ProxyPreview
+        :nodes="renderProxies"
+        :latency-map="latencyMap"
+      />
     </template>
     <template v-slot:content>
       <ProxiesContent :render-proxies="renderProxies" />
@@ -94,7 +97,7 @@ const proxyProvider = computed(() =>
   proxyProviederList.value.find((group) => group.name === props.name)!,
 )
 const allProxies = computed(() => proxyProvider.value.proxies.map((node) => node.name) ?? [])
-const { renderProxies, proxiesCount } = useRenderProxyList(allProxies)
+const { renderProxies, proxiesCount, latencyMap } = useRenderProxyList(allProxies)
 
 const subscriptionInfo = computed(() => {
   const info = proxyProvider.value.subscriptionInfo
