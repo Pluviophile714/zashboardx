@@ -458,6 +458,7 @@ const en = {
   metricsLive: 'Live data',
   smartMetricsActive: 'Metrics from active outbound: {name}',
   smartMetricsRecommended: 'Metrics from Smart recommendation: {name}',
+  smartMetricsFixed: 'Metrics from the fixed Smart route: {name}',
   metricsPolling: 'Polling fallback',
   metricsStale: 'Stale data',
   metricsOrganizing: 'Organizing data',

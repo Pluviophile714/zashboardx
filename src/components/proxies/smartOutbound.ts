@@ -3,6 +3,7 @@ import { smartOrderMap, smartWeightsMap } from '@/assembly/proxies/smart'
 import {
   filterIPv6History,
   getIndependentTestUrl,
+  getNowProxyNodeName,
   getProbeHistory,
   getSelectedProxyPath,
   healthCheckedSmartGroups,
@@ -73,6 +74,7 @@ export const getSmartOutbound = (groupName: string) => {
 
   if (!isSmartProxy(group)) return ''
 
+  if (group.fixed) return getSmartLeaf(groupName) ?? getNowProxyNodeName(group.fixed)
   return getActiveConnectionOutbound(groupName) || getTopSmartNode(groupName)
 }
 
@@ -178,6 +180,6 @@ export const getProxyDisplayLatency = (name: string, groupName?: string) => {
     }
   }
 
-  if (ownUnmonitoredProbe && proxyMetricsAvailable.value) return
+  if (ownUnmonitoredProbe && (unmonitoredSmart.fixed || proxyMetricsAvailable.value)) return
   return probe.delay === undefined ? undefined : { delay: probe.delay }
 }

@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { handlerProxySelect, proxyMap } from '@/assembly/proxies'
-import { PROXY_CARD_SIZE, PROXY_TYPE } from '@/constant'
+import { PROXY_CARD_SIZE } from '@/constant'
 import { useCollapseTransition } from '@/composables/use-collapse-transition'
 import { scrollNodeIntoViewKey } from '@/helper/proxies-scroll'
 import { openProxyGroupChain } from '@/helper/proxy-group-chain'
-import { resolveProxyGroupBrowseAction } from '@/helper/proxyGroupBrowse'
+import { canSelectBranchLeaf, resolveProxyGroupBrowseAction } from '@/helper/proxyGroupBrowse'
 import { PROXIES_PARENT_CLASS } from '@/helper/utils'
 import { minProxyCardWidth, proxyCardSize } from '@/store/settings'
 import { useVirtualizer } from '@tanstack/vue-virtual'
@@ -29,9 +29,7 @@ const emit = defineEmits<{
   (event: 'drill-into', groupName: string): void
 }>()
 const { t } = useI18n()
-const parentType = computed(() =>
-  props.name ? proxyMap.value[props.name]?.type.toLowerCase() : undefined,
-)
+const parent = computed(() => (props.name ? proxyMap.value[props.name] : undefined))
 const isChildGroup = (nodeName: string) => Boolean(proxyMap.value[nodeName]?.all?.length)
 const openChildGroup = (nodeName: string) => {
   if (props.drillable) {
@@ -43,10 +41,10 @@ const openChildGroup = (nodeName: string) => {
 
 const canSelectWithinBranch = (nodeName: string) =>
   props.drillable &&
+  props.browseOnly &&
   props.allowBranchSelection &&
-  props.now !== nodeName &&
   !isChildGroup(nodeName) &&
-  (parentType.value === PROXY_TYPE.Selector || parentType.value === PROXY_TYPE.Smart)
+  canSelectBranchLeaf(parent.value, nodeName)
 
 const selectMember = (nodeName: string) => {
   if (props.name && proxyMap.value[props.name]?.all?.includes(nodeName)) {
@@ -62,7 +60,7 @@ const handleNodeClick = (nodeName: string) => {
   }
 
   const action = resolveProxyGroupBrowseAction(
-    parentType.value,
+    parent.value?.type,
     isChildGroup(nodeName),
     Boolean(props.browseOnly),
     props.allowBranchSelection,

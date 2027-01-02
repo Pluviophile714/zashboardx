@@ -446,6 +446,7 @@ const zh: LANG_MESSAGE = {
   metricsLive: '实时数据',
   smartMetricsActive: '数据来源：实际出站节点 {name}',
   smartMetricsRecommended: '数据来源：Smart 推荐节点 {name}',
+  smartMetricsFixed: '数据来源：Smart 固定线路的节点 {name}',
   metricsPolling: '轮询兜底',
   metricsStale: '数据滞后',
   metricsOrganizing: '数据整理中',

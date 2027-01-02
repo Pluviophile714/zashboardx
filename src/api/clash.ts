@@ -58,11 +58,17 @@ export const fetchProxyProviderLatencyAPI = (
   )
 }
 
-export const fetchProxyGroupLatencyAPI = (proxyName: string, url: string, timeout: number) => {
+export const fetchProxyGroupLatencyAPI = (
+  proxyName: string,
+  url: string,
+  timeout: number,
+  keepFixed?: boolean,
+) => {
   return axios.get<Record<string, number>>(`/group/${encodeURIComponent(proxyName)}/delay`, {
     params: {
       url,
       timeout,
+      'keep-fixed': keepFixed,
     },
   })
 }

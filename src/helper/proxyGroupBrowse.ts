@@ -1,4 +1,19 @@
+import { normalizeProxyType } from '../../packages/metrics-helper/src/proxyMonitoring.ts'
+
 export type ProxyGroupBrowseAction = 'drill' | 'select' | 'ignore'
+
+export const isLockableAutoProxyGroup = (type?: string) => {
+  const normalized = normalizeProxyType(type)
+  return normalized === 'fallback' || normalized === 'smart' || normalized === 'urltest'
+}
+
+export const canSelectBranchLeaf = (
+  parent: { type: string; now?: string; fixed?: string } | undefined,
+  member: string,
+) => {
+  if (isLockableAutoProxyGroup(parent?.type)) return parent?.fixed !== member
+  return normalizeProxyType(parent?.type) === 'selector' && parent?.now !== member
+}
 
 export const resolveProxyGroupBrowseAction = (
   parentType: string | undefined,
@@ -6,12 +21,11 @@ export const resolveProxyGroupBrowseAction = (
   browseOnly: boolean,
   allowBranchSelection = false,
 ): ProxyGroupBrowseAction => {
-  const type = parentType?.toLowerCase()
-  if (isGroup && type === 'fallback' && (!browseOnly || allowBranchSelection)) {
+  if (isGroup && isLockableAutoProxyGroup(parentType) && (!browseOnly || allowBranchSelection)) {
     return 'select'
   }
   if (browseOnly) return isGroup ? 'drill' : 'ignore'
-  if (isGroup && type !== 'selector') return 'drill'
+  if (isGroup && normalizeProxyType(parentType) !== 'selector') return 'drill'
   return 'select'
 }
 

@@ -515,6 +515,7 @@ const smartMetricsSource = computed(
 const smartMetricsSourceLabel = computed(() => {
   const source = smartMetricsSource.value
   if (!source) return
+  if (source.source === 'fixed') return t('smartMetricsFixed', { name: source.name })
   return t(source.source === 'active' ? 'smartMetricsActive' : 'smartMetricsRecommended', {
     name: source.name,
   })

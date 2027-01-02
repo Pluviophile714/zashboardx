@@ -67,3 +67,37 @@ test('can walk Smart now through an ordinary group before rankings appear', () =
     { name: 'Recommended', source: 'recommended' },
   )
 })
+
+test('follows a fixed member through a nested Smart without borrowing an unrelated leaf', () => {
+  const selected = {
+    ...proxies,
+    Aggregate: { ...proxies.Aggregate, now: 'NestedSmart', fixed: 'NestedSmart' },
+    NestedSmart: { ...proxies.NestedSmart, now: 'Select', fixed: 'Select' },
+  }
+  const resolveFixed = (hasNodeSamples: (name: string) => boolean, own = false) =>
+    resolveSmartFallbackSource(
+      'ProxyGame',
+      selected,
+      () => own,
+      () => 'Active',
+      () => 'Active',
+      hasNodeSamples,
+    )
+  assert.deepEqual(
+    resolveFixed(() => true),
+    { name: 'Recommended', source: 'fixed' },
+  )
+  assert.equal(
+    resolveFixed((name) => name === 'Active'),
+    undefined,
+  )
+  assert.equal(
+    resolveFixed(() => true, true),
+    undefined,
+  )
+  selected.NestedSmart.fixed = 'Loop'
+  assert.equal(
+    resolveFixed(() => true),
+    undefined,
+  )
+})

@@ -10,6 +10,8 @@
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { parseArgs } from 'node:util'
+import { isSmartProxy, normalizeProxyType } from '../packages/metrics-helper/src/proxyMonitoring.ts'
+import { isLockableAutoProxyGroup } from '../src/helper/proxyGroupBrowse.ts'
 
 const CORS = {
   'access-control-allow-origin': '*',
@@ -133,6 +135,19 @@ export const createMockServer = async ({
   const fixture = buildFixture({ groups, nodes, connections, providers: providerCount })
   const { proxies, providers, nodeNames, activeConnections } = fixture
   const proxySelections = []
+  const proxyUnlocks = []
+  const automaticMembers = new Map()
+
+  const unlockGroup = (groupName, method) => {
+    const group = proxies[groupName]
+    if (!group?.fixed || !isLockableAutoProxyGroup(group.type)) return
+    proxyUnlocks.push({ groupName, method })
+    group.fixed = ''
+    group.now = isSmartProxy(group)
+      ? 'Smart - Select'
+      : (automaticMembers.get(groupName) ?? group.all[0] ?? '')
+    automaticMembers.delete(groupName)
+  }
 
   /*
    * 两个可在运行时改的开关,verify 会用到:
@@ -186,7 +201,7 @@ export const createMockServer = async ({
     })
 
   const server = createServer(async (req, res) => {
-    const { pathname } = new URL(req.url, 'http://localhost')
+    const { pathname, searchParams } = new URL(req.url, 'http://localhost')
 
     if (req.method === 'OPTIONS') {
       res.writeHead(204, CORS)
@@ -247,22 +262,48 @@ export const createMockServer = async ({
       ]
     }
 
-    // 测速类端点(节点 / 组 / provider healthcheck)
+    const groupDelay = pathname.match(/^\/group\/([^/]+)\/delay$/)
+    if (groupDelay && req.method === 'GET') {
+      const groupName = decodeURIComponent(groupDelay[1])
+      if (searchParams.get('keep-fixed') !== 'true') unlockGroup(groupName, 'GET')
+      const results = Object.fromEntries(
+        (proxies[groupName]?.all ?? []).map((name) => [name, control.latencyValue]),
+      )
+      return setTimeout(() => json(res, results), control.latencyDelayMs)
+    }
+
+    // 测速类端点(节点 / provider healthcheck)
     if (pathname.endsWith('/delay') || pathname.includes('/healthcheck')) {
       return setTimeout(() => json(res, { delay: control.latencyValue }), control.latencyDelayMs)
     }
 
-    if (pathname.startsWith('/proxies/') && req.method === 'PUT') {
-      const groupName = decodeURIComponent(pathname.slice('/proxies/'.length))
+    const groupPath = pathname.match(/^\/proxies\/([^/]+)$/)
+    if (groupPath && req.method === 'PUT') {
+      const groupName = decodeURIComponent(groupPath[1])
       const { name } = await readBody(req)
       proxySelections.push({ groupName, name })
 
-      if (proxies[groupName] && name) {
-        proxies[groupName].now = name
-        if (proxies[groupName].type === 'Fallback') proxies[groupName].fixed = name
+      const group = proxies[groupName]
+      const lockable = isLockableAutoProxyGroup(group?.type)
+      if (
+        !group?.all?.includes(name) ||
+        (!lockable && normalizeProxyType(group.type) !== 'selector')
+      ) {
+        res.writeHead(400, CORS)
+        return res.end()
       }
-
-      return json(res, {})
+      if (lockable) {
+        if (!group.fixed) automaticMembers.set(groupName, group.now)
+        group.fixed = name
+      }
+      group.now = name
+      res.writeHead(204, CORS)
+      return res.end()
+    }
+    if (groupPath && req.method === 'DELETE') {
+      unlockGroup(decodeURIComponent(groupPath[1]), 'DELETE')
+      res.writeHead(204, CORS)
+      return res.end()
     }
 
     return json(res, {})
@@ -324,6 +365,7 @@ export const createMockServer = async ({
   return {
     ...fixture,
     proxySelections,
+    proxyUnlocks,
     url: `http://127.0.0.1:${actualPort}`,
     port: actualPort,
     close: () =>

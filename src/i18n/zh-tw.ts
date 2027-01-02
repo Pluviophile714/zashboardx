@@ -446,6 +446,7 @@ const zhTW: LANG_MESSAGE = {
   metricsLive: '即時資料',
   smartMetricsActive: '資料來源：實際出站節點 {name}',
   smartMetricsRecommended: '資料來源：Smart 推薦節點 {name}',
+  smartMetricsFixed: '資料來源：Smart 固定線路的節點 {name}',
   metricsPolling: '輪詢備援',
   metricsStale: '資料延遲',
   metricsOrganizing: '資料整理中',

@@ -19,6 +19,7 @@ import {
 import { GLOBAL, IPV6_TEST_URL, NOT_CONNECTED, PROXY_TYPE, SPEEDTEST_MODE } from '@/constant'
 import { getConnectionChains, isProxyGroup } from '@/helper'
 import { showNotification } from '@/helper/notification'
+import { isLockableAutoProxyGroup } from '@/helper/proxyGroupBrowse'
 import { canStoreProxyMetrics } from '@/helper/proxyMetricsCandidates'
 import { saveProxyMetricsProbeSamples } from '@/store/proxyMetrics'
 import {
@@ -50,18 +51,16 @@ import {
   speedtestUrlWithDefault,
 } from './state'
 
-let fetchTime = 0
+let latestFetch = 0
 
 export const fetchProxies = async () => {
-  const nowTime = Date.now()
-
-  fetchTime = nowTime
+  const requestId = ++latestFetch
 
   const [proxyRes, providerRes] = await Promise.all([fetchProxiesAPI(), fetchProxyProviderAPI()])
   const proxyData = proxyRes.data
   const providerData = providerRes.data
 
-  if (fetchTime !== nowTime) {
+  if (latestFetch !== requestId) {
     return
   }
 
@@ -128,12 +127,10 @@ export const fetchProxies = async () => {
 
 export const handlerProxySelect = async (proxyGroupName: string, proxyName: string) => {
   const proxyGroup = proxyMap.value[proxyGroupName]
-  const groupType = proxyGroup.type.toLowerCase()
-  const isFallback = groupType === PROXY_TYPE.Fallback
-
-  if (groupType === PROXY_TYPE.LoadBalance) return
+  if (!proxyGroup || normalizeProxyType(proxyGroup.type) === PROXY_TYPE.LoadBalance) return
+  const locksMember = isLockableAutoProxyGroup(proxyGroup.type)
   const isAlreadySelected = (group?: Proxy) =>
-    group?.now === proxyName && (!isFallback || group.fixed === proxyName)
+    (locksMember ? group?.fixed : group?.now) === proxyName
 
   if (isAlreadySelected(proxyGroup)) {
     await fetchProxies()
@@ -143,20 +140,20 @@ export const handlerProxySelect = async (proxyGroupName: string, proxyName: stri
 
   const previousName = proxyMap.value[proxyGroupName].now
   await selectProxyAPI(proxyGroupName, proxyName)
-  if (isFallback) {
+  if (locksMember) {
     await fetchProxies()
   } else {
     proxyMap.value[proxyGroupName].now = proxyName
   }
 
-  const fallbackChanged =
+  const changedToRequestedMember =
     previousName !== proxyName && proxyMap.value[proxyGroupName]?.now === proxyName
-  if (automaticDisconnection.value && (!isFallback || fallbackChanged)) {
+  if (automaticDisconnection.value && (!locksMember || changedToRequestedMember)) {
     activeConnections.value
       .filter((c) => getConnectionChains(c).includes(proxyGroupName))
       .forEach((c) => disconnectById(c.id))
   }
-  if (!isFallback) void fetchProxies()
+  if (!locksMember) void fetchProxies()
 }
 
 // provider 节点走 provider 作用域的 healthcheck 端点,避免节点不在
@@ -388,6 +385,12 @@ const testLatencyOneByOneWithTip = async (
 
 export const proxyGroupLatencyTest = async (proxyGroupName: string) => {
   const proxyNode = proxyMap.value[proxyGroupName]
+  const unlocksGroup = Boolean(proxyNode.fixed) && isLockableAutoProxyGroup(proxyNode.type)
+  if (unlocksGroup) {
+    await deleteFixedProxyAPI(proxyGroupName)
+    await fetchProxies()
+  }
+
   const all = (proxyNode.all ?? []).filter(isProxyAvailabilityTracked)
   const url = getTestUrl(proxyGroupName)
 
@@ -397,9 +400,6 @@ export const proxyGroupLatencyTest = async (proxyGroupName: string) => {
       normalizeProxyType(proxyNode.type) as PROXY_TYPE,
     )
   ) {
-    if (proxyNode.fixed) {
-      deleteFixedProxyAPI(proxyGroupName)
-    }
     return testLatencyOneByOneWithTip(proxyGroupName, all, url, proxyGroupName)
   }
 
@@ -425,7 +425,12 @@ export const proxyGroupLatencyTest = async (proxyGroupName: string) => {
     if (hasBorrowedGroup) {
       await Promise.all([...ipv6Targets].map((name) => limiter(() => testIPv6(name))))
     } else {
-      const results = await fetchProxyGroupLatencyAPI(proxyGroupName, IPV6_TEST_URL, timeout).then(
+      const results = await fetchProxyGroupLatencyAPI(
+        proxyGroupName,
+        IPV6_TEST_URL,
+        timeout,
+        unlocksGroup || undefined,
+      ).then(
         ({ data }) => data,
         () => ({}) as Record<string, number>,
       )
@@ -434,7 +439,13 @@ export const proxyGroupLatencyTest = async (proxyGroupName: string) => {
     }
   }
   const startedAt = Date.now()
-  const { data: latencyResult } = await fetchProxyGroupLatencyAPI(proxyGroupName, url, timeout)
+  // An explicit unlock has already run. Leave any pin set during this test alone.
+  const { data: latencyResult } = await fetchProxyGroupLatencyAPI(
+    proxyGroupName,
+    url,
+    timeout,
+    unlocksGroup || undefined,
+  )
   const timestamp = new Date().toISOString()
 
   // The kernel reports results under the names it tested. Probe borrowed leaves explicitly

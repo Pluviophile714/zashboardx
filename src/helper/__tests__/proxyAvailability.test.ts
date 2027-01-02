@@ -31,9 +31,9 @@ const settings = {
 }
 const smartOrderMap = ref({})
 const smartWeightsMap = ref({})
-const activeConnections = ref<{ chains: string[]; downloadSpeed: number; uploadSpeed: number }[]>(
-  [],
-)
+const activeConnections = ref<
+  { id?: string; chains: string[]; downloadSpeed: number; uploadSpeed: number }[]
+>([])
 const supportsIndependent = ref(true)
 const src = new URL('../../', import.meta.url)
 const proxiesFacadeUrl = new URL('assembly/proxies/index.ts', src)
@@ -43,6 +43,17 @@ const kernel = {
   calls: [] as { name: string; url: string; group?: boolean }[],
   groupResults: {} as Record<string, number>,
   delay: 185,
+  selections: [] as { group: string; member: string }[],
+  unlocks: [] as string[],
+  disconnected: [] as string[],
+  beforeUnlock: async () => {},
+  beforeProbe: () => {},
+}
+const unlockGroup = (name: string) => {
+  const group = kernel.proxies[name]
+  if (!group.fixed) return
+  group.fixed = ''
+  group.now = group.type === 'Smart' ? 'Smart - Select' : (group.all?.[0] ?? '')
 }
 const recordKernelProbe = (name: string, url: string, delay: number) => {
   const target = kernel.proxies[name]
@@ -61,7 +72,7 @@ const modules = {
   'store/settings': settings,
   'assembly/connections': {
     activeConnections,
-    disconnectById: noop,
+    disconnectById: (id: string) => kernel.disconnected.push(id),
     connectionAccessor: () => ({ chains: (connection: { chains: string[] }) => connection.chains }),
   },
   'assembly/proxies/smart': {
@@ -77,18 +88,34 @@ const modules = {
     updateProxyProvider: noop,
   },
   'api/clash': {
-    deleteFixedProxyAPI: noop,
-    selectProxyAPI: noop,
+    deleteFixedProxyAPI: async (name: string) => {
+      kernel.unlocks.push(name)
+      await kernel.beforeUnlock()
+      unlockGroup(name)
+    },
+    selectProxyAPI: async (group: string, member: string) => {
+      kernel.selections.push({ group, member })
+      kernel.proxies[group].fixed = member
+      kernel.proxies[group].now = member
+    },
     fetchProxiesAPI: async () => ({ data: { proxies: structuredClone(kernel.proxies) } }),
     fetchProxyProviderAPI: async () => ({ data: { providers: {} } }),
     fetchProxyProviderLatencyAPI: () => assert.fail('fixture uses a top-level leaf'),
     fetchProxyLatencyAPI: async (name: string, url: string) => {
+      kernel.beforeProbe()
       kernel.calls.push({ name, url })
       const delay = url === IPV6_TEST_URL ? 0 : kernel.delay
       recordKernelProbe(name, url, delay)
       return { status: 200, data: { delay } }
     },
-    fetchProxyGroupLatencyAPI: async (name: string, url: string) => {
+    fetchProxyGroupLatencyAPI: async (
+      name: string,
+      url: string,
+      _: number,
+      keepFixed?: boolean,
+    ) => {
+      kernel.beforeProbe()
+      if (!keepFixed) unlockGroup(name)
       kernel.calls.push({ name, url, group: true })
       for (const [member, delay] of Object.entries(kernel.groupResults))
         recordKernelProbe(member, url, delay)
@@ -156,12 +183,13 @@ const {
 const {
   getDisplayHistoryByName,
   hasDisplayHistoryByName,
+  handlerProxySelect,
   proxyLatencyTest,
   proxyGroupLatencyTest,
 } = await import('../../assembly/proxies/index.ts')
 const { IPV6_TEST_URL, SPEEDTEST_MODE, TEST_URL } = await import('../../constant/index.ts')
 const { useRenderProxyList } = await import('../../composables/use-render-proxy-list.ts')
-const { getProxyDisplayLatency, getSmartFallbackSource } =
+const { getProxyDisplayLatency, getSmartFallbackSource, getSmartOutbound } =
   await import('../../components/proxies/smartOutbound.ts')
 const {
   getProxyMetricsSamplesCacheKey,
@@ -321,12 +349,12 @@ test('single Smart card waits for the leaf POST and preserves its complete strip
   assert.equal(Object.values(proxyMetricsTimelineMap.value)[0].buckets.at(-1)?.sampleCount, 1)
 })
 
-for (const mode of ['DASHBOARD', 'GROUP'] as const) {
+for (const mode of ['DASHBOARD', 'CORE'] as const) {
   test('Selector ' + mode + ' testing posts only eligible, measured targets', async (t) => {
     setupBorrowedGroup()
     settings.speedtestMode.value = SPEEDTEST_MODE[mode]
-    settings.independentLatencyTest.value = mode === 'GROUP'
-    settings.IPv6test.value = mode === 'GROUP'
+    settings.independentLatencyTest.value = mode === 'CORE'
+    settings.IPv6test.value = mode === 'CORE'
     kernel.groupResults = { Aggregate: 999, Other: 92, DIRECT: 1, REJECT: 0 }
     const samples: ProxyMetricsSample[] = []
     t.mock.method(globalThis, 'fetch', async (_: string, options?: RequestInit) => {
@@ -334,10 +362,10 @@ for (const mode of ['DASHBOARD', 'GROUP'] as const) {
       return Response.json({ generatedAt: new Date().toISOString(), nodes: {} })
     })
     await proxyGroupLatencyTest('Google')
-    const url = mode === 'GROUP' ? healthUrl : TEST_URL
+    const url = mode === 'CORE' ? healthUrl : TEST_URL
     assert.equal(
       kernel.calls.some((call) => call.group),
-      mode === 'GROUP',
+      mode === 'CORE',
     )
     assert.ok(kernel.calls.some((call) => call.name === 'Leaf' && call.url === url && !call.group))
     assert.ok(kernel.calls.every((call) => call.name !== 'Aggregate'))
@@ -375,6 +403,12 @@ beforeEach(() => {
   kernel.calls = []
   kernel.groupResults = {}
   kernel.delay = 185
+  kernel.selections = []
+  kernel.unlocks = []
+  kernel.disconnected = []
+  kernel.beforeUnlock = async () => {}
+  kernel.beforeProbe = noop
+  settings.automaticDisconnection.value = false
   settings.speedtestMode.value = SPEEDTEST_MODE.DASHBOARD
   settings.IPv6test.value = false
   proxyMetricsAvailable.value = false
@@ -392,6 +426,170 @@ beforeEach(() => {
   settings.proxySortType.value = 'defaultsort'
   settings.useSmartGroupSort.value = false
   supportsIndependent.value = true
+})
+
+for (const type of ['Smart', 'URL-Test', 'Fallback']) {
+  test(
+    type + ' pins an automatically selected member and only disconnects on a route change',
+    async () => {
+      setupBorrowedGroup()
+      Object.assign(kernel.proxies.Aggregate, { type, now: 'Nested', all: ['Nested', 'Other'] })
+      proxyMap.value = structuredClone(kernel.proxies)
+      settings.automaticDisconnection.value = true
+      activeConnections.value = [
+        {
+          id: 'related',
+          chains: ['Leaf', 'Nested', 'Aggregate', 'Google'],
+          downloadSpeed: 0,
+          uploadSpeed: 0,
+        },
+        { id: 'unrelated', chains: ['Other'], downloadSpeed: 0, uploadSpeed: 0 },
+      ]
+
+      await handlerProxySelect('Aggregate', 'Nested')
+      assert.equal(proxyMap.value.Aggregate.fixed, 'Nested')
+      assert.equal(proxyMap.value.Aggregate.now, 'Nested')
+      assert.deepEqual(kernel.selections, [{ group: 'Aggregate', member: 'Nested' }])
+      assert.deepEqual(kernel.disconnected, [])
+
+      await handlerProxySelect('Aggregate', 'Nested')
+      assert.equal(kernel.selections.length, 1)
+
+      await handlerProxySelect('Aggregate', 'Other')
+      assert.deepEqual(kernel.selections.at(-1), { group: 'Aggregate', member: 'Other' })
+      assert.equal(proxyMap.value.Aggregate.fixed, 'Other')
+      assert.equal(proxyMap.value.Aggregate.now, 'Other')
+      assert.deepEqual(kernel.disconnected, ['related'])
+      assert.equal(proxyMap.value.Google.now, 'Aggregate')
+      assert.equal(proxyMap.value.Nested.now, 'Leaf')
+    },
+  )
+}
+
+test('skips selection when the group disappears during lock revalidation', async () => {
+  setupBorrowedGroup()
+  Object.assign(proxyMap.value.Aggregate, { now: 'Nested', fixed: 'Nested' })
+  delete kernel.proxies.Aggregate
+  const { handlerProxySelect: select } = await import('../../assembly/proxies/clash.ts')
+
+  await select('Aggregate', 'Nested')
+
+  assert.equal(proxyMap.value.Aggregate, undefined)
+  assert.deepEqual(kernel.selections, [])
+  assert.deepEqual(kernel.disconnected, [])
+})
+
+for (const mode of ['DASHBOARD', 'CORE'] as const) {
+  test(
+    mode + ' refreshes an unlocked Smart before probing and never stores its wrapper sample',
+    async (t) => {
+      setupBorrowedGroup()
+      Object.assign(kernel.proxies.Aggregate, { now: 'Nested', fixed: 'Nested' })
+      proxyMap.value = structuredClone(kernel.proxies)
+      settings.speedtestMode.value = SPEEDTEST_MODE[mode]
+      settings.independentLatencyTest.value = false
+      kernel.groupResults = { Leaf: 92, Aggregate: 999 }
+      const gate = Promise.withResolvers<void>()
+      kernel.beforeUnlock = () => gate.promise
+      kernel.beforeProbe = () => {
+        assert.equal(proxyMap.value.Aggregate.fixed, '')
+        assert.equal(proxyMap.value.Aggregate.now, 'Smart - Select')
+      }
+      const samples: ProxyMetricsSample[] = []
+      t.mock.method(globalThis, 'fetch', async (_: string, options?: RequestInit) => {
+        samples.push(...JSON.parse(String(options?.body)).samples)
+        return Response.json({ generatedAt: new Date().toISOString(), nodes: {} })
+      })
+
+      const testRun = proxyGroupLatencyTest('Aggregate')
+      assert.deepEqual(kernel.unlocks, ['Aggregate'])
+      assert.deepEqual(kernel.calls, [])
+      assert.equal(proxyMap.value.Aggregate.fixed, 'Nested')
+      gate.resolve()
+      await testRun
+      assert.deepEqual(kernel.calls, [
+        mode === 'DASHBOARD'
+          ? { name: 'Leaf', url: TEST_URL }
+          : { name: 'Aggregate', url: TEST_URL, group: true },
+      ])
+      assert.deepEqual(
+        samples.map(({ nodeName }) => nodeName),
+        ['Leaf'],
+      )
+      assert.equal(proxyMap.value.Aggregate.now, 'Smart - Select')
+      assert.equal(proxyMap.value.Aggregate.fixed, '')
+      assert.equal(proxyMap.value.Nested.now, 'Leaf')
+    },
+  )
+}
+
+test('Dashboard clears a Smart lock even when there are no eligible probes', async (t) => {
+  setupBorrowedGroup()
+  Object.assign(kernel.proxies.Aggregate, { all: ['DIRECT'], now: 'DIRECT', fixed: 'DIRECT' })
+  proxyMap.value = structuredClone(kernel.proxies)
+  t.mock.method(globalThis, 'fetch', () => assert.fail('no Metrics samples expected'))
+  await proxyGroupLatencyTest('Aggregate')
+  assert.deepEqual(kernel.calls, [])
+  assert.deepEqual(kernel.unlocks, ['Aggregate'])
+  assert.equal(proxyMap.value.Aggregate.fixed, '')
+  assert.equal(proxyMap.value.Aggregate.now, 'Smart - Select')
+})
+
+for (const type of ['Fallback', 'URL-Test']) {
+  for (const mode of ['DASHBOARD', 'CORE'] as const) {
+    test(
+      type + ' clears its own lock before a ' + mode + ' group probe with no results',
+      async (t) => {
+        setupBorrowedGroup()
+        Object.assign(kernel.proxies.Aggregate, {
+          type,
+          all: ['Other', 'Nested'],
+          now: 'Nested',
+          fixed: 'Nested',
+        })
+        proxyMap.value = structuredClone(kernel.proxies)
+        settings.speedtestMode.value = SPEEDTEST_MODE[mode]
+        kernel.beforeProbe = () => {
+          assert.equal(proxyMap.value.Aggregate.fixed, '')
+          assert.equal(proxyMap.value.Aggregate.now, 'Other')
+        }
+        t.mock.method(globalThis, 'fetch', () => assert.fail('no Metrics samples expected'))
+
+        await proxyGroupLatencyTest('Aggregate')
+        assert.deepEqual(kernel.unlocks, ['Aggregate'])
+        assert.deepEqual(kernel.calls, [{ name: 'Aggregate', url: TEST_URL, group: true }])
+        assert.equal(proxyMap.value.Aggregate.fixed, '')
+        assert.equal(proxyMap.value.Aggregate.now, 'Other')
+        assert.equal(proxyMap.value.Nested.now, 'Leaf')
+      },
+    )
+  }
+}
+
+test('a pinned aggregate borrows only its selected leaf, ignoring stale active traffic and ranks', () => {
+  setupBorrowedGroup()
+  Object.assign(proxyMap.value.Aggregate, {
+    all: ['Nested', 'Other'],
+    now: 'Nested',
+    fixed: 'Nested',
+  })
+  smartOrderMap.value = { Aggregate: { Other: 1 } }
+  activeConnections.value = [{ chains: ['Other', 'Aggregate'], downloadSpeed: 1, uploadSpeed: 0 }]
+  proxyMetricsMap.value = { Other: summary(84), Aggregate: summary(999) }
+  assert.deepEqual(getProxyDisplayLatency('Aggregate', 'Google'), {
+    delay: 75,
+    smartSource: { name: 'Leaf', source: 'fixed' },
+  })
+  assert.equal(getSmartOutbound('Aggregate'), 'Leaf')
+  proxyMap.value.Leaf.history = []
+  proxyMap.value.Leaf.extra = {}
+  assert.equal(latency('Aggregate', 'Google'), undefined)
+
+  Object.assign(proxyMap.value.Aggregate, { now: 'Smart - Select', fixed: '' })
+  assert.deepEqual(getProxyDisplayLatency('Aggregate', 'Google'), {
+    delay: 84,
+    smartSource: { name: 'Other', source: 'active' },
+  })
 })
 
 test('counts nested Fallbacks beneath a URL-less Selector using each selected branch', () => {

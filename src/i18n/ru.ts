@@ -461,6 +461,7 @@ const ru: LANG_MESSAGE = {
   metricsLive: 'Данные в реальном времени',
   smartMetricsActive: 'Данные активного узла: {name}',
   smartMetricsRecommended: 'Данные узла, рекомендованного Smart: {name}',
+  smartMetricsFixed: 'Данные узла закреплённого маршрута Smart: {name}',
   metricsPolling: 'Резервный опрос',
   metricsStale: 'Данные устарели',
   metricsOrganizing: 'Обработка данных',

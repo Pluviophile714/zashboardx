@@ -94,6 +94,7 @@ import { useI18n } from 'vue-i18n'
 import { PROXY_TYPE } from '@/constant'
 import {
   getFirstPathDivergence,
+  isLockableAutoProxyGroup,
   isSameGroupPath,
   pathThroughChild,
   pathToGroup,
@@ -104,6 +105,7 @@ const browsePath = ref<string[]>([])
 const branchParent = ref('')
 const { t } = useI18n()
 const currentPath = computed(() => getProxyGroupChains(proxyGroupChainTarget.value))
+const viewedPath = computed(() => pathToGroup(browsePath.value, selectedProxy.value))
 const isCurrentPath = computed(() => isSameGroupPath(browsePath.value, currentPath.value))
 const isBrowseOnly = computed(() => Boolean(firstDivergence.value))
 const branchOptions = computed(() => getDirectChildProxyGroups(branchParent.value))
@@ -141,7 +143,7 @@ const browseInto = (parentName: string, childName: string) => {
 
 const drillInto = (childName: string) => browseInto(selectedProxy.value, childName)
 
-const firstDivergence = computed(() => getFirstPathDivergence(browsePath.value, currentPath.value))
+const firstDivergence = computed(() => getFirstPathDivergence(viewedPath.value, currentPath.value))
 const canSwitchToBranch = computed(() => {
   const divergence = firstDivergence.value
   if (!divergence) return false
@@ -149,7 +151,7 @@ const canSwitchToBranch = computed(() => {
   const parent = proxyMap.value[divergence.parent]
   const type = parent?.type.toLowerCase()
   return (
-    (type === PROXY_TYPE.Selector || type === PROXY_TYPE.Fallback) &&
+    (type === PROXY_TYPE.Selector || isLockableAutoProxyGroup(type)) &&
     Boolean(parent?.all?.includes(divergence.child))
   )
 })
@@ -168,6 +170,17 @@ const resetBrowsing = () => {
   const child = proxyGroupChainInitialChild.value
   if (child && child !== selectedProxy.value) browseInto(root, child)
 }
+
+watch(currentPath, (path, previousPath) => {
+  if (
+    proxyGroupChainModalOpen.value &&
+    !isSameGroupPath(path, previousPath) &&
+    !firstDivergence.value &&
+    browsePath.value.length > viewedPath.value.length
+  ) {
+    browsePath.value = path
+  }
+})
 
 watch(
   [proxyGroupChainModalOpen, proxyGroupChainTarget, proxyGroupChainInitialChild],

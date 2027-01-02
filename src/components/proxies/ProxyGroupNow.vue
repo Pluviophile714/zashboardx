@@ -93,7 +93,8 @@ const shouldShowNow = computed(() => {
 })
 
 const finalOutbound = computed(() => {
-  const activeOutbound = getActiveConnectionOutbound(props.name)
+  const activeOutbound =
+    isSmartGroup.value && isFixed.value ? '' : getActiveConnectionOutbound(props.name)
 
   if (activeOutbound) {
     return activeOutbound

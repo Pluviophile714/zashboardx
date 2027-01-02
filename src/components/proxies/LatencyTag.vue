@@ -94,6 +94,7 @@ const latency = computed(() => {
 const fallbackLabel = computed(() => {
   const result = displayLatency.value?.smartSource
   if (!result) return
+  if (result.source === 'fixed') return t('smartMetricsFixed', { name: result.name })
   return t(result.source === 'active' ? 'smartMetricsActive' : 'smartMetricsRecommended', {
     name: result.name,
   })
