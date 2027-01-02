@@ -1,4 +1,5 @@
-import { loadConfig } from './config.js'
+import { AUTO_UNLOCK_METADATA_KEY, AutoUnlockGuard } from './autoUnlock.js'
+import { loadConfig, resolveAutoUnlockEnabled } from './config.js'
 import { MetricsAggregationCache } from './metricsCache.js'
 import { MetricsDetailsCache } from './metricsDetailsCache.js'
 import { MetricsUpdateHub } from './metricsEvents.js'
@@ -56,7 +57,18 @@ const client = new MihomoClient({
   baseUrl: config.mihomoBaseUrl,
   secret: config.mihomoSecret,
 })
+const savedAutoUnlock = storage.getMetadata(AUTO_UNLOCK_METADATA_KEY)
+const autoUnlock = new AutoUnlockGuard({
+  enabled: resolveAutoUnlockEnabled(config.autoUnlockEnabled, savedAutoUnlock),
+  failureThreshold: config.autoUnlockFailureThreshold,
+  cooldownSeconds: config.autoUnlockCooldownSeconds,
+  probeTestUrl: config.probeTestUrl,
+  probeTimeoutMs: config.probeTimeoutMs,
+  client,
+  onUnlock: (event) => updates.publish({ type: 'auto_unlock', event }),
+})
 const runner = new ProbeRunner({
+  autoUnlock,
   client,
   storage,
   config,
@@ -68,6 +80,7 @@ const runner = new ProbeRunner({
   storageWorker,
 })
 const server = createMetricsServer({
+  autoUnlock,
   canStoreMetrics: (name) => client.canStoreMetrics(name),
   storage,
   detailsCache,

@@ -189,7 +189,7 @@ export class MetricsStorage {
 
     this.#database = new DatabaseSync(this.#databasePath)
     // Leave temp_store at its default so full history rebuilds can spill to disk.
-    this.#database.exec('PRAGMA cache_size = -16000;')
+    this.#database.exec('PRAGMA busy_timeout = 5000; PRAGMA cache_size = -16000;')
 
     if (options.readonly) {
       this.#database.exec('PRAGMA query_only = ON;')
@@ -285,6 +285,16 @@ export class MetricsStorage {
       'schema_version',
       '2',
     )
+  }
+
+  getMetadata(key: string): string | null {
+    const row = this.#prepare('SELECT value FROM metadata WHERE key = ?').get(key) as
+      { value: string } | undefined
+    return row?.value ?? null
+  }
+
+  setMetadata(key: string, value: string): void {
+    this.#prepare('INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)').run(key, value)
   }
 
   recordNode(nodeName: string, type: string | null, nowMs = Date.now()) {

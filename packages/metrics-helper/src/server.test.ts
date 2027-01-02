@@ -3,6 +3,8 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
+import { AUTO_UNLOCK_METADATA_KEY, AutoUnlockGuard } from './autoUnlock.js'
+import { resolveAutoUnlockEnabled } from './config.js'
 import { MetricsAggregationCache } from './metricsCache.js'
 import { MetricsDetailsCache, type MetricsDetailsSnapshot } from './metricsDetailsCache.js'
 import { MetricsUpdateHub } from './metricsEvents.js'
@@ -10,7 +12,7 @@ import {
   MetricsTimelineBundleCache,
   type MetricsTimelineBundleSnapshot,
 } from './metricsTimelineBundleCache.js'
-import { MihomoClient } from './mihomoClient.js'
+import { MihomoClient, type MihomoProxySnapshot } from './mihomoClient.js'
 import { createMetricsServer } from './server.js'
 import { MetricsStorage } from './storage.js'
 import type { HelperHealth, NodeMetrics } from './types.js'
@@ -270,10 +272,36 @@ test('serves health and node metrics as JSON', async () => {
   }
 })
 
-test('streams ready and snapshot events to live metrics clients', async () => {
+test('streams ready, snapshot and real auto-unlock events to live metrics clients', async () => {
   const storage = createStorage()
   const updates = new MetricsUpdateHub()
+  const snapshot: MihomoProxySnapshot = {
+    nodes: [],
+    providerProxies: new Map(),
+    providerTestUrls: new Map(),
+    healthCheckedSmartGroups: new Set(),
+    proxies: {
+      Smart: { type: 'Smart', fixed: 'Unavailable', all: ['Unavailable', 'DIRECT'] },
+      Unavailable: { type: 'Trojan', history: [{ time: at(0), delay: 0 }] },
+    },
+  }
+  const guard = new AutoUnlockGuard({
+    enabled: true,
+    failureThreshold: 2,
+    cooldownSeconds: 60,
+    probeTestUrl: 'https://example.com',
+    probeTimeoutMs: 5000,
+    client: {
+      getProxy: async () => snapshot.proxies.Smart,
+      unfixedProxy: async () => true,
+      probeNodeTarget: async () => {
+        throw new Error('no active check needed')
+      },
+    },
+    onUnlock: (event) => updates.publish({ type: 'auto_unlock', event }),
+  })
   const server = createMetricsServer({
+    autoUnlock: guard,
     storage,
     health: {
       ok: true,
@@ -305,10 +333,102 @@ test('streams ready and snapshot events to live metrics clients', async () => {
     const eventChunk = decoder.decode((await reader.read()).value)
     assert.match(eventChunk, /event: snapshot_ready/)
     assert.match(eventChunk, /"snapshotAt":"2026-07-04T00:02:00.000Z"/)
+
+    await guard.inspect(snapshot)
+    snapshot.proxies.Unavailable.history = [{ time: at(1), delay: 0 }]
+    await guard.inspect(snapshot)
+    const unlockChunk = decoder.decode((await reader.read()).value)
+    assert.match(unlockChunk, /event: auto_unlock/)
+    assert.deepEqual(JSON.parse(unlockChunk.split('\n')[1].slice(6)), {
+      type: 'auto_unlock',
+      event: guard.getStatus().recentEvents[0],
+    })
   } finally {
     await reader.cancel()
     server.close()
     storage.close()
+  }
+})
+
+test('validates auto-unlock settings and persists only a changed switch to restart', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'zashboardx-auto-unlock-settings-'))
+  tempDirs.push(dir)
+  const path = join(dir, 'metrics.sqlite')
+  const storage = new MetricsStorage(path)
+  storage.init()
+  const metadata: [string, string][] = []
+  const setMetadata = storage.setMetadata.bind(storage)
+  storage.setMetadata = (key, value) => {
+    metadata.push([key, value])
+    setMetadata(key, value)
+  }
+  const guard = new AutoUnlockGuard({
+    enabled: resolveAutoUnlockEnabled(true, storage.getMetadata(AUTO_UNLOCK_METADATA_KEY)),
+    failureThreshold: 3,
+    cooldownSeconds: 60,
+    probeTestUrl: 'https://example.com',
+    probeTimeoutMs: 5000,
+    client: {
+      getProxy: async () => {
+        throw new Error('unexpected get')
+      },
+      unfixedProxy: async () => {
+        throw new Error('unexpected delete')
+      },
+      probeNodeTarget: async () => {
+        throw new Error('unexpected probe')
+      },
+    },
+  })
+  const server = createMetricsServer({
+    storage,
+    autoUnlock: guard,
+    defaultWindowSeconds: 3600,
+    health: {
+      ok: true,
+      mihomoReachable: true,
+      running: false,
+      lastProbeAt: null,
+      lastProbeError: null,
+      lastProbeNodeCount: 0,
+      version: 'test',
+    },
+  })
+  const url = (await listen(server)) + '/api/metrics/auto-unlock'
+  const post = (body: unknown) => fetch(url, { method: 'POST', body: JSON.stringify(body) })
+  try {
+    assert.deepEqual(await (await fetch(url)).json(), {
+      enabled: true,
+      failureThreshold: 3,
+      cooldownSeconds: 60,
+      trackedGroups: [],
+      recentEvents: [],
+    })
+    for (const body of [null, {}, false, { enabled: 'false' }, { enabled: 0 }]) {
+      assert.equal((await post(body)).status, 400)
+    }
+    assert.equal((await fetch(url, { method: 'POST', body: '{' })).status, 400)
+    assert.equal((await post({ enabled: true })).status, 200)
+    assert.deepEqual(metadata, [])
+    const disabled = { ...guard.getStatus(), enabled: false }
+    assert.deepEqual(await (await post({ enabled: false })).json(), disabled)
+    assert.deepEqual(await (await post({ enabled: false })).json(), disabled)
+    assert.deepEqual(metadata, [[AUTO_UNLOCK_METADATA_KEY, '0']])
+    assert.equal(guard.enabled, false)
+  } finally {
+    server.close()
+    storage.close()
+  }
+
+  const restarted = new MetricsStorage(path)
+  restarted.init()
+  try {
+    assert.equal(
+      resolveAutoUnlockEnabled(true, restarted.getMetadata(AUTO_UNLOCK_METADATA_KEY)),
+      false,
+    )
+  } finally {
+    restarted.close()
   }
 })
 

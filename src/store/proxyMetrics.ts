@@ -1,5 +1,6 @@
 import { ref, shallowRef } from 'vue'
 import {
+  fetchAutoUnlockStatusAPI,
   fetchProxyMetricsBucketSamplesAPI,
   fetchProxyMetricsDetailsAPI,
   fetchProxyMetricsHelperAPI,
@@ -8,6 +9,9 @@ import {
   fetchProxyMetricsTimelineBundleAPI,
   openProxyMetricsEvents,
   postProxyMetricsSamplesAPI,
+  updateAutoUnlockEnabledAPI,
+  type AutoUnlockEvent,
+  type AutoUnlockStatus,
   type ProxyMetricsBucketSamplesResponse,
   type ProxyMetricsDetailsResponse,
   type ProxyMetricsEventSourceConstructor,
@@ -74,6 +78,40 @@ export const proxyMetricsFallback = ref(false)
 export const proxyMetricsLastRequestAt = ref(0)
 export const proxyMetricsLiveConnected = ref(false)
 export const proxyMetricsLastEventAt = ref(0)
+
+export const autoUnlockStatus = shallowRef<AutoUnlockStatus | null>(null)
+export const autoUnlockAvailable = ref(false)
+export const latestAutoUnlockEvent = shallowRef<AutoUnlockEvent | null>(null)
+let autoUnlockRequestId = 0
+let pendingAutoUnlockUpdate: Promise<AutoUnlockStatus | null> | undefined
+
+export const refreshAutoUnlockStatus = async () => {
+  if (pendingAutoUnlockUpdate) return pendingAutoUnlockUpdate
+  const requestId = ++autoUnlockRequestId
+  const status = await fetchAutoUnlockStatusAPI()
+  if (requestId === autoUnlockRequestId) {
+    autoUnlockStatus.value = status
+    autoUnlockAvailable.value = status !== null
+  }
+  return status
+}
+
+export const setAutoUnlockEnabled = (enabled: boolean) => {
+  if (pendingAutoUnlockUpdate) return pendingAutoUnlockUpdate
+  autoUnlockRequestId++
+  pendingAutoUnlockUpdate = updateAutoUnlockEnabledAPI(enabled)
+    .then((status) => {
+      if (status) {
+        autoUnlockStatus.value = status
+        autoUnlockAvailable.value = true
+      }
+      return status
+    })
+    .finally(() => {
+      pendingAutoUnlockUpdate = undefined
+    })
+  return pendingAutoUnlockUpdate
+}
 
 let stopLiveUpdates: (() => void) | undefined
 
@@ -196,6 +234,23 @@ export const startProxyMetricsLiveUpdates = (
       proxyMetricsLiveConnected.value = connected
     },
     options.EventSourceConstructor,
+    (event) => {
+      if (event.id === latestAutoUnlockEvent.value?.id) return
+      const status = autoUnlockStatus.value
+      if (status) {
+        autoUnlockStatus.value = {
+          ...status,
+          trackedGroups: status.trackedGroups.filter(
+            (group) => group.groupName !== event.groupName,
+          ),
+          recentEvents: [
+            event,
+            ...status.recentEvents.filter((entry) => entry.id !== event.id),
+          ].slice(0, 50),
+        }
+      }
+      latestAutoUnlockEvent.value = event
+    },
   )
 
   stopLiveUpdates = () => {

@@ -1,11 +1,11 @@
-import { normalizeProxyType } from '../../packages/metrics-helper/src/proxyMonitoring.ts'
+import {
+  isLockableAutoProxyGroup,
+  normalizeProxyType,
+} from '../../packages/metrics-helper/src/proxyMonitoring.ts'
 
 export type ProxyGroupBrowseAction = 'drill' | 'select' | 'ignore'
 
-export const isLockableAutoProxyGroup = (type?: string) => {
-  const normalized = normalizeProxyType(type)
-  return normalized === 'fallback' || normalized === 'smart' || normalized === 'urltest'
-}
+export { isLockableAutoProxyGroup }
 
 export const canSelectBranchLeaf = (
   parent: { type: string; now?: string; fixed?: string } | undefined,

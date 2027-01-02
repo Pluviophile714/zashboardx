@@ -100,6 +100,7 @@
           />
         </SettingItem>
         <GroupTestUrlsSettings />
+        <AutoUnlockSettings v-if="isVisibleAutoUnlock" />
       </div>
     </template>
     <template v-if="hasVisibleProxyStyleItems">
@@ -241,6 +242,7 @@ import { QuestionMarkCircleIcon } from '@heroicons/vue/24/outline'
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import TextInput from '../../common/TextInput.vue'
+import AutoUnlockSettings from './AutoUnlockSettings.vue'
 import GroupTestUrlsSettings from './GroupTestUrlsSettings.vue'
 import IconSettings from './IconSettings.vue'
 
@@ -253,6 +255,7 @@ const isVisibleMediumLatency = useIsSettingVisible(k.mediumLatencyDesc)
 const isVisibleIpv6Test = useIsSettingVisible(k.ipv6Test)
 const isVisibleIndependentLatencyTest = useIsSettingVisible(k.independentLatencyTest)
 const isVisibleGroupTestUrls = useIsSettingVisible(k.groupTestUrls)
+const isVisibleAutoUnlock = useIsSettingVisible(k.autoUnlockEnabled)
 const isVisibleTwoColumnProxyGroup = useIsSettingVisible(k.twoColumnProxyGroup)
 const isVisibleProxyFolderMode = useIsSettingVisible(k.proxyFolderMode)
 const isVisibleTruncateProxyName = useIsSettingVisible(k.truncateProxyName)
@@ -285,6 +288,7 @@ const hasVisibleLatencyItems = computed(() => {
     isVisibleMediumLatency.value ||
     isVisibleIpv6Test.value ||
     isVisibleIndependentLatencyTest.value ||
+    isVisibleAutoUnlock.value ||
     (independentLatencyTest.value && isVisibleGroupTestUrls.value)
   )
 })

@@ -128,6 +128,88 @@ export type ProxyMetricsSnapshotReadyEvent = {
   windowSeconds: number
 }
 
+export type AutoUnlockEvent = {
+  id: string
+  timestamp: string
+  groupName: string
+  groupType: string
+  fixedMember: string
+  resolvedTarget: string
+  failureCount: number
+  reason: 'target_unavailable'
+  healthyAlternative: string
+  healthyAlternativeTarget: string
+}
+
+export type AutoUnlockTrackedGroup = {
+  groupName: string
+  groupType: string
+  fixedMember: string
+  resolvedTarget: string | null
+  consecutiveFailures: number
+  status: 'unknown' | 'healthy' | 'failing' | 'blocked_no_alternative' | 'cooldown'
+}
+
+export type AutoUnlockStatus = {
+  enabled: boolean
+  failureThreshold: number
+  cooldownSeconds: number
+  trackedGroups: AutoUnlockTrackedGroup[]
+  recentEvents: AutoUnlockEvent[]
+}
+
+const isAutoUnlockEvent = (value: unknown): value is AutoUnlockEvent => {
+  if (!value || typeof value !== 'object') return false
+  const event = value as Partial<AutoUnlockEvent>
+  return (
+    [
+      event.id,
+      event.groupName,
+      event.groupType,
+      event.fixedMember,
+      event.resolvedTarget,
+      event.healthyAlternative,
+      event.healthyAlternativeTarget,
+    ].every((field) => typeof field === 'string' && field.length > 0) &&
+    typeof event.timestamp === 'string' &&
+    Number.isFinite(Date.parse(event.timestamp)) &&
+    isNonNegativeInteger(event.failureCount) &&
+    event.reason === 'target_unavailable'
+  )
+}
+
+const requestAutoUnlockStatus = async (options?: RequestInit): Promise<AutoUnlockStatus | null> => {
+  try {
+    const response = await fetch('/api/metrics/auto-unlock', {
+      cache: 'no-store',
+      signal: AbortSignal.timeout(6000),
+      ...options,
+    })
+    if (!response.ok) return null
+    const data = (await response.json()) as AutoUnlockStatus
+    if (
+      typeof data?.enabled !== 'boolean' ||
+      !isNonNegativeInteger(data.failureThreshold) ||
+      !isNonNegativeInteger(data.cooldownSeconds) ||
+      !Array.isArray(data.trackedGroups) ||
+      !Array.isArray(data.recentEvents)
+    )
+      return null
+    return data
+  } catch {
+    return null
+  }
+}
+
+export const fetchAutoUnlockStatusAPI = () => requestAutoUnlockStatus()
+
+export const updateAutoUnlockEnabledAPI = (enabled: boolean) =>
+  requestAutoUnlockStatus({
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  })
+
 type ProxyMetricsEventSource = {
   onerror: (() => void) | null
   onopen: (() => void) | null
@@ -141,6 +223,7 @@ export const openProxyMetricsEvents = (
   onSnapshotReady: (event: ProxyMetricsSnapshotReadyEvent) => void,
   onConnectionChange: (connected: boolean) => void = () => undefined,
   EventSourceConstructor?: ProxyMetricsEventSourceConstructor,
+  onAutoUnlock?: (event: AutoUnlockEvent) => void,
 ) => {
   const EventSourceClass =
     EventSourceConstructor ??
@@ -179,6 +262,19 @@ export const openProxyMetricsEvents = (
       // Ignore malformed live events and let the polling fallback recover.
     }
   })
+
+  if (onAutoUnlock) {
+    source.addEventListener('auto_unlock', ({ data }) => {
+      try {
+        const payload = JSON.parse(data) as { type?: unknown; event?: unknown } | null
+        if (payload?.type === 'auto_unlock' && isAutoUnlockEvent(payload.event)) {
+          onAutoUnlock(payload.event)
+        }
+      } catch {
+        // Ignore malformed live events.
+      }
+    })
+  }
 
   return () => source.close()
 }

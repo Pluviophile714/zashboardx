@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { loadConfig } from './config.js'
+import { loadConfig, resolveAutoUnlockEnabled } from './config.js'
 
 test('defaults to a short observer collection interval', () => {
   const config = loadConfig({} as NodeJS.ProcessEnv)
@@ -35,4 +35,35 @@ test('allows tuning metrics aggregation cache timing', () => {
 
   assert.equal(config.metricsCacheTtlSeconds, 5)
   assert.equal(config.metricsCacheRefreshDebounceMs, 500)
+})
+
+test('defaults auto-unlock on and validates the environment overrides', () => {
+  const defaults = loadConfig({})
+  assert.equal(defaults.autoUnlockEnabled, true)
+  assert.equal(defaults.autoUnlockFailureThreshold, 3)
+  assert.equal(defaults.autoUnlockCooldownSeconds, 60)
+  for (const value of ['False', '0', 'off', ' no ']) {
+    assert.equal(loadConfig({ AUTO_UNLOCK_ENABLED: value }).autoUnlockEnabled, false)
+  }
+  for (const value of ['TRUE', '1', 'on', 'yes', 'invalid']) {
+    assert.equal(loadConfig({ AUTO_UNLOCK_ENABLED: value }).autoUnlockEnabled, true)
+  }
+  const overrides = loadConfig({
+    AUTO_UNLOCK_FAILURE_THRESHOLD: '2',
+    AUTO_UNLOCK_COOLDOWN_SECONDS: '0',
+  })
+  assert.equal(overrides.autoUnlockFailureThreshold, 2)
+  assert.equal(overrides.autoUnlockCooldownSeconds, 0)
+  for (const value of ['-1', '1.5', 'invalid', '']) {
+    const invalid = loadConfig({
+      AUTO_UNLOCK_FAILURE_THRESHOLD: value,
+      AUTO_UNLOCK_COOLDOWN_SECONDS: value,
+    })
+    assert.equal(invalid.autoUnlockFailureThreshold, 3)
+    assert.equal(invalid.autoUnlockCooldownSeconds, 60)
+  }
+  assert.equal(loadConfig({ AUTO_UNLOCK_FAILURE_THRESHOLD: '1' }).autoUnlockFailureThreshold, 3)
+  assert.equal(resolveAutoUnlockEnabled(true, '0'), false)
+  assert.equal(resolveAutoUnlockEnabled(false, '1'), true)
+  assert.equal(resolveAutoUnlockEnabled(false, null), false)
 })

@@ -1,4 +1,5 @@
 import type { ServerResponse } from 'node:http'
+import type { AutoUnlockEvent } from './autoUnlock.js'
 
 export type MetricsSnapshotReadyEvent = {
   type: 'snapshot_ready'
@@ -34,7 +35,7 @@ export class MetricsUpdateHub {
     return cleanup
   }
 
-  publish(event: MetricsSnapshotReadyEvent) {
+  publish(event: MetricsSnapshotReadyEvent | { type: 'auto_unlock'; event: AutoUnlockEvent }) {
     for (const client of this.#clients) {
       writeEvent(client, event.type, event)
     }

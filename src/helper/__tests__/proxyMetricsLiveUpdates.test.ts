@@ -2,11 +2,17 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { test } from 'node:test'
 import {
+  fetchAutoUnlockStatusAPI,
   openProxyMetricsEvents,
+  updateAutoUnlockEnabledAPI,
+  type AutoUnlockEvent,
   type ProxyMetricsSnapshotReadyEvent,
 } from '../../api/metricsHelper.ts'
 import {
+  autoUnlockAvailable,
+  autoUnlockStatus,
   hasProxyMetricsOneHourSamplesReady,
+  latestAutoUnlockEvent,
   proxyMetricsDetailsMap,
   proxyMetricsLastEventAt,
   proxyMetricsLiveConnected,
@@ -14,10 +20,13 @@ import {
   proxyMetricsSamplesMap,
   proxyMetricsSamplesSnapshotMap,
   proxyMetricsUpdatedAt,
+  refreshAutoUnlockStatus,
   refreshProxyMetrics,
   refreshProxyMetricsDetails,
+  setAutoUnlockEnabled,
   startProxyMetricsLiveUpdates,
 } from '../../store/proxyMetrics.ts'
+import { escapeHtml } from '../escapeHtml.ts'
 
 type Listener = (event: { data: string }) => void
 
@@ -53,6 +62,96 @@ const proxiesPageSource = readFileSync(
   new URL('../../views/ProxiesPage.vue', import.meta.url),
   'utf8',
 )
+
+const unlockEvent: AutoUnlockEvent = {
+  id: 'unlock-1',
+  timestamp: '2026-08-11T02:00:00.000Z',
+  groupName: 'US & EU',
+  groupType: 'Smart',
+  fixedMember: 'Selector',
+  resolvedTarget: '<node "test">',
+  failureCount: 3,
+  reason: 'target_unavailable',
+  healthyAlternative: 'Backup',
+  healthyAlternativeTarget: 'Backup node',
+}
+
+test('validates auto-unlock SSE alongside the existing snapshot stream', () => {
+  const events: AutoUnlockEvent[] = []
+  const close = openProxyMetricsEvents(
+    () => undefined,
+    undefined,
+    FakeEventSource,
+    (event) => events.push(event),
+  )
+  const stream = FakeEventSource.latest!
+  stream.emit('auto_unlock', null)
+  stream.emit('auto_unlock', {
+    type: 'auto_unlock',
+    event: { ...unlockEvent, timestamp: 'invalid' },
+  })
+  stream.emit('auto_unlock', { type: 'auto_unlock', event: { ...unlockEvent, groupName: 123 } })
+  stream.emit('auto_unlock', { type: 'auto_unlock', event: unlockEvent })
+  close()
+  assert.deepEqual(events, [unlockEvent])
+  assert.ok(stream.closed)
+})
+
+test('escapes the group and resolved target before showing an HTML notification', () => {
+  assert.equal(escapeHtml('&<>"\''), '&amp;&lt;&gt;&quot;&#39;')
+  assert.equal(escapeHtml(unlockEvent.groupName), 'US &amp; EU')
+  assert.equal(escapeHtml(unlockEvent.resolvedTarget), '&lt;node &quot;test&quot;&gt;')
+  assert.match(proxiesPageSource, /watch\(\s*latestAutoUnlockEvent,[\s\S]*?fetchProxies\(\)/)
+  assert.match(
+    proxiesPageSource,
+    /group: escapeHtml\(event\.groupName\), target: escapeHtml\(event\.resolvedTarget\)/,
+  )
+})
+
+test('gets and updates the auto-unlock switch, handling 404 and static HTML gracefully', async (t) => {
+  const status = {
+    enabled: true,
+    failureThreshold: 3,
+    cooldownSeconds: 60,
+    trackedGroups: [],
+    recentEvents: [],
+  }
+  const fetchMock = t.mock.method(globalThis, 'fetch', async (input, options) => {
+    assert.equal(input, '/api/metrics/auto-unlock')
+    if (options?.method === 'POST') {
+      assert.equal(new Headers(options.headers).get('content-type'), 'application/json')
+      assert.deepEqual(JSON.parse(String(options.body)), { enabled: false })
+      return Response.json({ ...status, enabled: false })
+    }
+    return Response.json(status)
+  })
+  assert.deepEqual(await fetchAutoUnlockStatusAPI(), status)
+  assert.deepEqual(await updateAutoUnlockEnabledAPI(false), { ...status, enabled: false })
+  await refreshAutoUnlockStatus()
+  assert.equal(autoUnlockAvailable.value, true)
+  await setAutoUnlockEnabled(false)
+  assert.equal(autoUnlockStatus.value?.enabled, false)
+
+  const close = startProxyMetricsLiveUpdates({ EventSourceConstructor: FakeEventSource })
+  try {
+    FakeEventSource.latest!.emit('auto_unlock', { type: 'auto_unlock', event: unlockEvent })
+    assert.deepEqual(latestAutoUnlockEvent.value, unlockEvent)
+    assert.deepEqual(autoUnlockStatus.value?.recentEvents, [unlockEvent])
+  } finally {
+    close()
+  }
+
+  fetchMock.mock.mockImplementationOnce(async () => new Response(null, { status: 404 }))
+  assert.equal(await refreshAutoUnlockStatus(), null)
+  assert.equal(autoUnlockAvailable.value, false)
+  assert.equal(autoUnlockStatus.value, null)
+  fetchMock.mock.mockImplementationOnce(async () => new Response('<html></html>'))
+  assert.equal(await fetchAutoUnlockStatusAPI(), null)
+  fetchMock.mock.mockImplementationOnce(async () => {
+    throw new Error('offline')
+  })
+  assert.equal(await updateAutoUnlockEnabledAPI(false), null)
+})
 
 const detailsResponse = (
   nodeName: string,

@@ -1,5 +1,6 @@
+import type { AutoUnlockGuard } from './autoUnlock.js'
 import type { MetricsHelperConfig } from './config.js'
-import type { MihomoClient } from './mihomoClient.js'
+import type { MihomoClient, MihomoProxySnapshot } from './mihomoClient.js'
 import type { ProbeStorageWorkerClient } from './probeStorageWorkerClient.js'
 import type { MetricsStorage } from './storage.js'
 import type { HelperHealth, ProbeSample } from './types.js'
@@ -11,6 +12,7 @@ type ProbeRunnerOptions = {
   health: HelperHealth
   onAfterRun?: () => Promise<void> | void
   storageWorker?: ProbeStorageWorkerClient
+  autoUnlock?: AutoUnlockGuard
 }
 
 const runBounded = async <T>(
@@ -38,6 +40,7 @@ export class ProbeRunner {
   readonly #health: HelperHealth
   readonly #onAfterRun?: () => Promise<void> | void
   readonly #storageWorker?: ProbeStorageWorkerClient
+  readonly #autoUnlock?: AutoUnlockGuard
   #timer?: NodeJS.Timeout
   #running = false
 
@@ -48,6 +51,7 @@ export class ProbeRunner {
     this.#health = options.health
     this.#onAfterRun = options.onAfterRun
     this.#storageWorker = options.storageWorker
+    this.#autoUnlock = options.autoUnlock
   }
 
   async runOnce() {
@@ -58,8 +62,10 @@ export class ProbeRunner {
     this.#running = true
     this.#health.running = true
 
+    let snapshot: MihomoProxySnapshot | undefined
     try {
-      const nodes = await this.#client.discoverProxyNodes(this.#config.probeTestUrl)
+      snapshot = await this.#client.discoverProxySnapshot(this.#config.probeTestUrl)
+      const { nodes } = snapshot
       const nowMs = Date.now()
       const staleMs = this.#config.fallbackProbeStaleSeconds * 1000
       const fallbackNodeNames = this.#storageWorker
@@ -122,6 +128,14 @@ export class ProbeRunner {
     } finally {
       this.#running = false
       this.#health.running = false
+    }
+
+    if (snapshot && this.#autoUnlock?.enabled) {
+      try {
+        await this.#autoUnlock.inspect(snapshot)
+      } catch {
+        // The guard shares this snapshot but its failures and timing are independent of Metrics.
+      }
     }
   }
 

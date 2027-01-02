@@ -10,6 +10,95 @@ const jsonResponse = (body: unknown, status = 200) =>
     },
   })
 
+test('reuses both discovery responses and targets provider-only versus top-level nodes', async () => {
+  const provider = '主用 / 服务商'
+  const node = '🇺🇸 USA / 05 [主]'
+  const group = '美 / Smart'
+  const testUrl = 'https://cp.cloudflare.com/generate_204'
+  const requests: { path: string; method: string; query: URLSearchParams }[] = []
+  const client = new MihomoClient({
+    baseUrl: 'http://mihomo.example/',
+    secret: 'fixture',
+    fetchImpl: async (input, options) => {
+      const url = new URL(String(input))
+      assert.equal(new Headers(options?.headers).get('Authorization'), 'Bearer fixture')
+      requests.push({
+        path: url.pathname,
+        method: options?.method ?? 'GET',
+        query: url.searchParams,
+      })
+      if (url.pathname === '/proxies')
+        return jsonResponse({
+          proxies: {
+            [group]: { type: 'Smart', fixed: node, all: [node, 'top'] },
+            top: { type: 'Trojan' },
+          },
+        })
+      if (url.pathname === '/providers/proxies')
+        return jsonResponse({
+          providers: {
+            [provider]: {
+              testUrl,
+              proxies: [
+                { name: node, type: 'Trojan' },
+                { name: 'top', type: 'Trojan' },
+              ],
+            },
+          },
+        })
+      if (options?.method === 'DELETE') return new Response(null, { status: 204 })
+      if (url.pathname.endsWith('/healthcheck') || url.pathname.endsWith('/delay'))
+        return jsonResponse({ delay: 92 })
+      return jsonResponse({ fixed: node })
+    },
+  })
+  const snapshot = await client.discoverProxySnapshot(testUrl)
+  assert.deepEqual(
+    requests.map(({ path }) => path),
+    ['/proxies', '/providers/proxies'],
+  )
+  assert.equal(snapshot.proxies[group].fixed, node)
+  assert.equal(snapshot.providerProxies.get(node)?.providerName, provider)
+  assert.equal(snapshot.providerTestUrls.get(provider), testUrl)
+  assert.equal(snapshot.nodes.find(({ name }) => name === node)?.probeable, false)
+  assert.equal(snapshot.nodes.find(({ name }) => name === 'top')?.probeable, undefined)
+  assert.equal(
+    (await client.probeNodeTarget({ nodeName: node, providerName: provider }, testUrl, 4500)).delay,
+    92,
+  )
+  assert.equal(
+    (
+      await client.probeNodeTarget(
+        { nodeName: 'top' },
+        'https://ipv6.google.com/generate_204',
+        5000,
+      )
+    ).success,
+    true,
+  )
+  assert.equal((await client.getProxy(group)).fixed, node)
+  assert.equal(await client.unfixedProxy(group), true)
+  const groupPath = '/proxies/' + encodeURIComponent(group)
+  assert.deepEqual(
+    requests.slice(2).map(({ path, method }) => [path, method]),
+    [
+      [
+        '/providers/proxies/' +
+          encodeURIComponent(provider) +
+          '/' +
+          encodeURIComponent(node) +
+          '/healthcheck',
+        'GET',
+      ],
+      ['/proxies/top/delay', 'GET'],
+      [groupPath, 'GET'],
+      [groupPath, 'DELETE'],
+    ],
+  )
+  assert.deepEqual(Object.fromEntries(requests[2].query), { url: testUrl, timeout: '4500' })
+  assert.equal(requests[3].query.get('url'), 'https://www.gstatic.com/generate_204')
+})
+
 test('filters IPv6-only timestamps and keeps normal buckets and genuine automatic Smart failures', async () => {
   const normalUrl = 'https://www.gstatic.com/generate_204'
   const alternateUrl = 'https://checks.example/204'

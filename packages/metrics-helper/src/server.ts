@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { createServer } from 'node:http'
+import { AUTO_UNLOCK_METADATA_KEY, type AutoUnlockGuard } from './autoUnlock.js'
 import type { MetricsAggregationCache } from './metricsCache.js'
 import type { MetricsDetailsCache } from './metricsDetailsCache.js'
 import type { MetricsUpdateHub } from './metricsEvents.js'
@@ -9,6 +10,7 @@ import type { MetricsStorage } from './storage.js'
 import type { HelperHealth, ProbeSample } from './types.js'
 
 type MetricsServerOptions = {
+  autoUnlock?: AutoUnlockGuard
   storage: MetricsStorage
   health: HelperHealth
   defaultWindowSeconds: number
@@ -203,6 +205,36 @@ export const createMetricsServer = (options: MetricsServerOptions) =>
     const url = new URL(request.url ?? '/', 'http://localhost')
     const canStoreMetrics = options.canStoreMetrics ?? (() => true)
 
+    if (url.pathname === '/api/metrics/auto-unlock') {
+      const guard = options.autoUnlock
+      if (!guard) {
+        sendStatus(response, 404, { error: 'not_found' })
+        return
+      }
+      if (request.method === 'POST') {
+        const body = await readJsonBody(request).catch(() => null)
+        const enabled = (body as { enabled?: unknown } | null)?.enabled
+        if (typeof enabled !== 'boolean') {
+          sendStatus(response, 400, { error: 'invalid_enabled' })
+          return
+        }
+        if (enabled !== guard.enabled) {
+          try {
+            options.storage.setMetadata(AUTO_UNLOCK_METADATA_KEY, enabled ? '1' : '0')
+            guard.setEnabled(enabled)
+          } catch {
+            sendStatus(response, 503, { error: 'auto_unlock_settings_unavailable' })
+            return
+          }
+        }
+      } else if (request.method !== 'GET') {
+        sendStatus(response, 405, { error: 'method_not_allowed' })
+        return
+      }
+      sendJson(response, guard.getStatus())
+      return
+    }
+
     if (request.method === 'POST' && url.pathname === '/api/metrics/samples') {
       try {
         const samples = extractPostedSamples(await readJsonBody(request))
@@ -273,7 +305,12 @@ export const createMetricsServer = (options: MetricsServerOptions) =>
       requestedSnapshotMs === null ? currentNowMs : Math.min(requestedSnapshotMs, currentNowMs)
 
     if (url.pathname === '/api/metrics/health') {
-      sendJson(response, options.health)
+      sendJson(
+        response,
+        options.autoUnlock
+          ? { ...options.health, autoUnlockEnabled: options.autoUnlock.enabled }
+          : options.health,
+      )
       return
     }
 

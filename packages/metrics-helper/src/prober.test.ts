@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
+import { AutoUnlockGuard } from './autoUnlock.js'
 import type { MetricsHelperConfig } from './config.js'
 import { MihomoClient } from './mihomoClient.js'
 import { ProbeRunner } from './prober.js'
@@ -46,6 +47,9 @@ const config: MetricsHelperConfig = {
   databasePath: ':memory:',
   metricsCacheRefreshDebounceMs: 1500,
   metricsCacheTtlSeconds: 10,
+  autoUnlockEnabled: true,
+  autoUnlockFailureThreshold: 3,
+  autoUnlockCooldownSeconds: 60,
 }
 
 const createHealth = (): HelperHealth => ({
@@ -56,6 +60,96 @@ const createHealth = (): HelperHealth => ({
   lastProbeError: null,
   lastProbeNodeCount: 0,
   version: 'test',
+})
+
+test('shares one scrape with auto-unlock and never stores guard probes or aggregate samples', async () => {
+  const storage = createStorage()
+  const health = createHealth()
+  const requests: string[] = []
+  const now = Date.now()
+  const history = [{ time: new Date(now).toISOString(), delay: 0 }]
+  const metadata = { reads: 0, writes: 0 }
+  storage.getMetadata = () => {
+    metadata.reads++
+    return null
+  }
+  storage.setMetadata = () => {
+    metadata.writes++
+  }
+  let liveFixed = 'middle'
+  const client = new MihomoClient({
+    baseUrl: config.mihomoBaseUrl,
+    secret: '',
+    fetchImpl: async (input, options) => {
+      const { pathname } = new URL(String(input))
+      requests.push((options?.method ?? 'GET') + ' ' + pathname)
+      if (pathname === '/proxies')
+        return jsonResponse({
+          proxies: {
+            aggregate: { type: 'Smart', fixed: liveFixed, all: ['middle', 'backup'], history },
+            middle: { type: 'Selector', now: 'down', all: ['down'], history },
+          },
+        })
+      if (pathname === '/providers/proxies')
+        return jsonResponse({
+          providers: {
+            sub: {
+              proxies: [
+                { name: 'down', type: 'Trojan', history },
+                { name: 'backup', type: 'Trojan', history: [{ ...history[0], delay: 80 }] },
+              ],
+            },
+          },
+        })
+      if (pathname === '/providers/proxies/sub/down/healthcheck') return jsonResponse({}, 503)
+      if (pathname === '/providers/proxies/sub/backup/healthcheck')
+        return jsonResponse({ delay: 95 })
+      if (pathname === '/proxies/aggregate' && options?.method === 'DELETE') {
+        liveFixed = ''
+        return new Response(null, { status: 204 })
+      }
+      assert.equal(pathname, '/proxies/aggregate')
+      return jsonResponse({ fixed: liveFixed })
+    },
+  })
+  const autoUnlock = new AutoUnlockGuard({
+    client,
+    enabled: true,
+    now: () => now + 2000,
+    failureThreshold: 2,
+    cooldownSeconds: 60,
+    probeTestUrl: config.probeTestUrl,
+    probeTimeoutMs: 5000,
+    onUnlock: () => {
+      throw new Error('subscriber error')
+    },
+  })
+  const runner = new ProbeRunner({ client, storage, config, health, autoUnlock })
+  try {
+    await runner.runOnce()
+    await runner.runOnce()
+    assert.deepEqual(requests, [
+      'GET /proxies',
+      'GET /providers/proxies',
+      'GET /proxies',
+      'GET /providers/proxies',
+      'GET /providers/proxies/sub/down/healthcheck',
+      'GET /providers/proxies/sub/backup/healthcheck',
+      'GET /proxies/aggregate',
+      'DELETE /proxies/aggregate',
+    ])
+    assert.equal(autoUnlock.getStatus().recentEvents.length, 1)
+    assert.deepEqual(metadata, { reads: 0, writes: 0 })
+    const metrics = storage.getNodeMetrics(3600, now + 3000)
+    assert.deepEqual(Object.keys(metrics).sort(), ['backup', 'down'])
+    assert.equal(metrics.backup.sampleCount, 1)
+    assert.equal(metrics.backup.lastDelay, 80)
+    assert.equal(metrics.down.sampleCount, 1)
+    assert.equal(health.ok, true)
+    assert.equal(health.lastProbeError, null)
+  } finally {
+    storage.close()
+  }
 })
 
 afterEach(() => {

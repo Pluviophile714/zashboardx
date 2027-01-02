@@ -130,6 +130,7 @@ export const createMockServer = async ({
   connections = 300,
   providers: providerCount = 4,
   metricsNodes = {},
+  autoUnlockStatus,
   smartWeights = {},
 } = {}) => {
   const fixture = buildFixture({ groups, nodes, connections, providers: providerCount })
@@ -137,6 +138,7 @@ export const createMockServer = async ({
   const proxySelections = []
   const proxyUnlocks = []
   const automaticMembers = new Map()
+  const metricsSubscribers = new Set()
 
   const unlockGroup = (groupName, method) => {
     const group = proxies[groupName]
@@ -242,8 +244,26 @@ export const createMockServer = async ({
     }
     if (pathname === '/api/metrics/events') {
       res.writeHead(200, { 'content-type': 'text/event-stream', ...CORS })
+      metricsSubscribers.add(res)
+      res.once('close', () => metricsSubscribers.delete(res))
       res.write(': mock metrics stream\n\n')
       return
+    }
+
+    if (pathname === '/api/metrics/auto-unlock') {
+      if (!autoUnlockStatus) return res.writeHead(404, CORS).end()
+      if (req.method === 'POST') {
+        const body = await readBody(req)
+        if (typeof body?.enabled !== 'boolean') {
+          res.writeHead(400, { 'content-type': 'application/json', ...CORS })
+          return res.end(JSON.stringify({ error: 'invalid_enabled' }))
+        }
+        autoUnlockStatus.enabled = body.enabled
+        if (!body.enabled) autoUnlockStatus.trackedGroups = []
+      } else if (req.method !== 'GET') {
+        return res.writeHead(405, CORS).end()
+      }
+      return json(res, autoUnlockStatus)
     }
 
     // 单节点测速会更新内核里的 history,随后页面重新 GET /proxies 才能看到排序变化。
@@ -366,6 +386,11 @@ export const createMockServer = async ({
     ...fixture,
     proxySelections,
     proxyUnlocks,
+    publishMetricsEvent: (event) => {
+      for (const response of metricsSubscribers) {
+        response.write('event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n')
+      }
+    },
     url: `http://127.0.0.1:${actualPort}`,
     port: actualPort,
     close: () =>

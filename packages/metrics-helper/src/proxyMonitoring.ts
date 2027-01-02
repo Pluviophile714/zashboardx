@@ -4,6 +4,11 @@ const healthCheckTypes = new Set(['fallback', 'urltest', 'loadbalance', 'smart']
 
 export const normalizeProxyType = (type?: string) => type?.replace(/[\s-]/g, '').toLowerCase()
 
+export const isLockableAutoProxyGroup = (type?: string) => {
+  const normalized = normalizeProxyType(type)
+  return normalized === 'fallback' || normalized === 'smart' || normalized === 'urltest'
+}
+
 export const isSmartProxy = (proxy?: ProxyEntry) => normalizeProxyType(proxy?.type) === 'smart'
 
 export const isGroupProxy = (proxy?: ProxyEntry) => {

@@ -357,6 +357,11 @@ export const SETTINGS_CATEGORIES: SettingsCategory[] = [
         section: 'latency',
       },
       {
+        key: `${SETTINGS_MENU_KEY.proxies}.autoUnlockEnabled`,
+        label: 'autoUnlockEnabled',
+        section: 'latency',
+      },
+      {
         key: `${SETTINGS_MENU_KEY.proxies}.proxyFolderMode`,
         label: 'proxyFolderMode',
         section: 'settingsSectionProxyDisplay',

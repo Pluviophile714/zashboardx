@@ -52,11 +52,17 @@ import ProxyProvider from '@/components/proxies/ProxyProvider.vue'
 import ProxyGroupChainModal from '@/components/proxies/ProxyGroupChainModal.vue'
 import { usePaddingForViews } from '@/composables/use-padding-for-views'
 import { disableProxiesPageScroll, renderProxiesPageItems } from '@/helper/proxies'
+import { escapeHtml } from '@/helper/escapeHtml'
+import { showNotification } from '@/helper/notification'
 import { PROXY_TAB_TYPE } from '@/constant'
 import { isMiddleScreen } from '@/helper/utils'
 import { fetchProxies } from '@/assembly/proxies'
 import { proxiesTabShow } from '@/assembly/proxies'
-import { refreshProxyMetrics, startProxyMetricsLiveUpdates } from '@/store/proxyMetrics'
+import {
+  latestAutoUnlockEvent,
+  refreshProxyMetrics,
+  startProxyMetricsLiveUpdates,
+} from '@/store/proxyMetrics'
 import { disableProxiesPageTextSelect, twoColumnProxyGroup } from '@/store/settings'
 import { folderManagerOpen, isProxyFolderModeActive } from '@/store/proxy-folders'
 import { useResizeObserver, useSessionStorage } from '@vueuse/core'
@@ -246,6 +252,21 @@ watch(proxiesTabShow, (tab, previousTab) => {
 
   nextTick(() => restoreScrollPosition(tab))
 })
+
+watch(
+  latestAutoUnlockEvent,
+  (event) => {
+    if (!event) return
+    void fetchProxies().catch(() => undefined)
+    showNotification({
+      content: 'autoUnlockNotification',
+      key: event.id,
+      type: 'alert-info',
+      params: { group: escapeHtml(event.groupName), target: escapeHtml(event.resolvedTarget) },
+    })
+  },
+  { flush: 'sync' },
+)
 
 onMounted(() => {
   stopMetricsLiveUpdates = startProxyMetricsLiveUpdates()
