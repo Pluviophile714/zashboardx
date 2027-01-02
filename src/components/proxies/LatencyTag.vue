@@ -39,13 +39,16 @@ import { CountUp } from 'countup.js'
 import dayjs from 'dayjs'
 import { computed, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { getProxyDisplayLatency } from './smartOutbound'
+import { proxyMetricsAvailable } from '@/store/proxyMetrics'
+import { getProxyDisplayLatency, getUnmonitoredSmart } from './smartOutbound'
 
 const { showTip } = useTooltip()
 const handlerHistoryTip = (e: Event) => {
   if (props.disableHistoryTip) return
 
-  const history = getHistoryByName(props.name ?? '', props.groupName)
+  const source = displayLatency.value?.smartSource?.name
+  if (!source && proxyMetricsAvailable.value && getUnmonitoredSmart(props.name ?? '')) return
+  const history = getHistoryByName(source ?? props.name ?? '', props.groupName)
 
   if (!history.length) return
 

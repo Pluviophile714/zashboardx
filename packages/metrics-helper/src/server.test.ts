@@ -4,15 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, test } from 'node:test'
 import { MetricsAggregationCache } from './metricsCache.js'
-import { MetricsDetailsCache } from './metricsDetailsCache.js'
+import { MetricsDetailsCache, type MetricsDetailsSnapshot } from './metricsDetailsCache.js'
 import { MetricsUpdateHub } from './metricsEvents.js'
 import {
   MetricsTimelineBundleCache,
   type MetricsTimelineBundleSnapshot,
 } from './metricsTimelineBundleCache.js'
+import { MihomoClient } from './mihomoClient.js'
 import { createMetricsServer } from './server.js'
 import { MetricsStorage } from './storage.js'
-import type { HelperHealth } from './types.js'
+import type { HelperHealth, NodeMetrics } from './types.js'
 
 const tempDirs: string[] = []
 const at = (minute: number) => new Date(Date.UTC(2026, 6, 4, 0, minute, 0)).toISOString()
@@ -55,6 +56,132 @@ const waitFor = async (predicate: () => boolean) => {
 
   assert.fail('condition was not met')
 }
+
+test('guards writes and cached reads with the last topology, and returns fresh leaf metrics on POST', async () => {
+  const storage = createStorage()
+  const testUrl = 'https://checks.example/204'
+  const sample = (nodeName: string, timestamp: string, delay = 80) => ({
+    nodeName,
+    timestamp,
+    delay,
+    testUrl,
+    success: true,
+  })
+  storage.insertProbeSample(sample('Aggregate', at(1)))
+  storage.insertProbeSample(sample('Selector', at(1)))
+  for (let minute = 0; minute < 30; minute++) storage.insertProbeSample(sample('Leaf', at(minute)))
+  let reachable = true
+  const client = new MihomoClient({
+    baseUrl: 'http://mihomo.example',
+    secret: '',
+    fetchImpl: async (url) => {
+      if (!reachable) return new Response(null, { status: 503 })
+      if (String(url).endsWith('/providers/proxies')) return Response.json({})
+      return Response.json({
+        proxies: {
+          Selector: { type: 'Selector', all: ['Aggregate', 'Leaf'] },
+          Aggregate: { type: 'Smart', all: ['Leaf'] },
+          Failover: { type: 'Fallback', all: ['Checked'] },
+          Checked: { type: 'Smart', all: ['Leaf'] },
+          Leaf: { type: 'Trojan' },
+        },
+      })
+    },
+  })
+  const now = () => Date.parse(at(30)) + 750
+  const emitted: number[] = []
+  const metricsCache = new MetricsAggregationCache({
+    storage,
+    defaultWindowSeconds: 86_400,
+    now,
+    refreshDebounceMs: 20,
+    ttlMs: 60_000,
+    onSnapshotReady: () => emitted.push(1),
+  })
+  metricsCache.refresh()
+  const server = createMetricsServer({
+    storage,
+    defaultWindowSeconds: 86_400,
+    now,
+    metricsCache,
+    canStoreMetrics: (name) => client.canStoreMetrics(name),
+    health: {
+      ok: true,
+      mihomoReachable: true,
+      running: false,
+      lastProbeAt: null,
+      lastProbeError: null,
+      lastProbeNodeCount: 0,
+      version: 'test',
+    },
+  })
+  const baseUrl = await listen(server)
+  const post = async (samples: unknown[]) => {
+    const response = await fetch(baseUrl + '/api/metrics/samples?window=24h', {
+      method: 'POST',
+      body: JSON.stringify({ samples }),
+    })
+    assert.equal(response.status, 200)
+    return (await response.json()) as {
+      accepted: number
+      rejected: number
+      nodes: Record<string, NodeMetrics>
+    }
+  }
+  try {
+    const cold = await post([sample('OfflineLeaf', at(2))])
+    assert.equal(cold.accepted, 1)
+    assert.equal(cold.nodes.OfflineLeaf.sampleCount, 1)
+    await client.discoverProxyNodes(testUrl)
+    reachable = false
+    await assert.rejects(client.discoverProxyNodes(testUrl), /503/)
+
+    const freshTimestamp = new Date(now() - 50).toISOString()
+    const result = await post([
+      sample('Aggregate', at(5)),
+      sample('Selector', at(5)),
+      sample('DIRECT', at(5)),
+      sample('Checked', at(5)),
+      sample('Leaf', freshTimestamp, 185),
+      { ...sample('Leaf', at(4)), testUrl: 'https://ipv6.google.com/generate_204', success: false },
+    ])
+    assert.equal(result.accepted, 2)
+    assert.equal(result.rejected, 4)
+    assert.equal(result.nodes.Leaf.lastDelay, 185)
+    assert.equal(result.nodes.Leaf.sampleCount, 31)
+    assert.deepEqual(result.nodes.Leaf.recentSamples?.at(-1), sample('Leaf', freshTimestamp, 185))
+    assert.equal(result.nodes.Checked.sampleCount, 1)
+
+    const details = await fetch(baseUrl + '/api/metrics/details?node=Leaf&window=1h&fresh=1').then(
+      async (response) => (await response.json()) as MetricsDetailsSnapshot,
+    )
+    assert.equal(details.timeline.buckets.at(-1)?.sampleCount, 1)
+    assert.equal(details.samples.at(-1)?.timestamp, freshTimestamp)
+    for (const resource of [
+      'samples?node=Aggregate',
+      'timeline?node=Aggregate',
+      'details?node=Aggregate',
+      'timeline-bundle?node=Aggregate',
+      'bucket-samples?node=Aggregate',
+      'nodes/Aggregate',
+    ]) {
+      assert.equal((await fetch(baseUrl + '/api/metrics/' + resource)).status, 404)
+    }
+    await waitFor(() => metricsCache.get()?.nodes.Leaf?.sampleCount === 31)
+    assert.ok(emitted.length >= 2)
+    const listed = await fetch(baseUrl + '/api/metrics/nodes').then(
+      async (response) => (await response.json()) as { nodes: Record<string, NodeMetrics> },
+    )
+    assert.equal(listed.nodes.Aggregate, undefined)
+    assert.equal(listed.nodes.Selector, undefined)
+    assert.equal(listed.nodes.OfflineLeaf.sampleCount, 1)
+    assert.equal(storage.getRecentProbeSamples('Aggregate', 86_400, 30, now()).length, 1)
+  } finally {
+    server.close()
+    metricsCache.stop()
+    storage.close()
+  }
+})
 
 afterEach(() => {
   for (const dir of tempDirs.splice(0)) {

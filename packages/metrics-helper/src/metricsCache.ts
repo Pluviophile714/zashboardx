@@ -44,6 +44,7 @@ export class MetricsAggregationCache {
   readonly #dirtyWindows = new Set<number>()
   readonly #refreshWindows = new Set<number>()
   readonly #refreshingWindows = new Set<number>()
+  readonly #refreshAfterWrite = new Set<number>()
   readonly #refreshWorkers = new Set<Worker>()
   #refreshTimer?: NodeJS.Timeout
 
@@ -96,8 +97,19 @@ export class MetricsAggregationCache {
     return snapshot
   }
 
-  markDirty(windowSeconds = this.#defaultWindowSeconds) {
-    this.scheduleRefresh(0, windowSeconds)
+  markDirty(windowSeconds?: number) {
+    const windows =
+      windowSeconds === undefined
+        ? new Set([
+            this.#defaultWindowSeconds,
+            ...this.#snapshots.keys(),
+            ...this.#refreshingWindows,
+          ])
+        : new Set([windowSeconds])
+    for (const window of windows) {
+      if (this.#refreshingWindows.has(window)) this.#refreshAfterWrite.add(window)
+      this.scheduleRefresh(0, window)
+    }
   }
 
   scheduleRefresh(delayMs = this.#refreshDebounceMs, windowSeconds = this.#defaultWindowSeconds) {
@@ -126,6 +138,7 @@ export class MetricsAggregationCache {
       this.#refreshTimer = undefined
     }
     this.#refreshWindows.clear()
+    this.#refreshAfterWrite.clear()
 
     for (const worker of this.#refreshWorkers) {
       void worker.terminate()
@@ -169,6 +182,7 @@ export class MetricsAggregationCache {
     worker.once('exit', () => {
       this.#refreshWorkers.delete(worker)
       this.#refreshingWindows.delete(windowSeconds)
+      if (this.#refreshAfterWrite.delete(windowSeconds)) this.scheduleRefresh(0, windowSeconds)
     })
     worker.once('error', () => {
       this.#refreshWorkers.delete(worker)

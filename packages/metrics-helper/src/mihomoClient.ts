@@ -1,3 +1,10 @@
+import {
+  getHealthCheckedSmartGroups,
+  isGroupProxy,
+  isIpv6ProbeUrl,
+  isSmartProxy,
+  normalizeProxyType,
+} from './proxyMonitoring.js'
 import type { DiscoveredProxyNode, ProbeSample } from './types.js'
 
 type MihomoClientOptions = {
@@ -6,15 +13,15 @@ type MihomoClientOptions = {
   fetchImpl?: typeof fetch
 }
 
+type MihomoHistory = { time?: string; delay?: number | string }[]
+
 type MihomoProxy = {
   name?: string
   type?: string
   all?: string[]
   now?: string
-  history?: {
-    time?: string
-    delay?: number | string
-  }[]
+  history?: MihomoHistory
+  extra?: Record<string, { history?: MihomoHistory }>
 }
 
 type ProxiesResponse = {
@@ -36,13 +43,8 @@ const builtinTypes = new Set(['direct', 'reject', 'rejectdrop', 'compatible'])
 
 const normalizeBaseUrl = (baseUrl: string) => baseUrl.replace(/\/+$/, '')
 
-const isGroupProxy = (proxy: MihomoProxy | undefined) => Array.isArray(proxy?.all)
-
-const isSmartProxy = (proxy: MihomoProxy | undefined) =>
-  proxy?.type?.replace(/[\s-]/g, '').toLowerCase() === 'smart'
-
 const isBuiltinProxy = (name: string, proxy: MihomoProxy | undefined) => {
-  const type = proxy?.type?.replace(/[\s-]/g, '').toLowerCase()
+  const type = normalizeProxyType(proxy?.type)
 
   return builtinNames.has(name) || (type ? builtinTypes.has(type) : false)
 }
@@ -52,58 +54,56 @@ const toHistorySamples = (
   proxy: MihomoProxy | undefined,
   testUrl: string | undefined,
 ): ProbeSample[] | undefined => {
-  if (!testUrl || !Array.isArray(proxy?.history)) {
-    return undefined
-  }
+  if (!testUrl || !proxy) return
 
-  const samples: ProbeSample[] = []
-
-  for (const item of proxy.history) {
-    const timestampMs = item.time ? Date.parse(item.time) : Number.NaN
-    const delay = typeof item.delay === 'number' ? item.delay : Number(item.delay)
-
-    if (!Number.isFinite(timestampMs) || !Number.isFinite(delay)) {
-      continue
-    }
-
-    if (delay > 0) {
-      samples.push({
-        nodeName,
-        testUrl,
-        timestamp: new Date(timestampMs).toISOString(),
-        delay,
-        success: true,
-      })
-      continue
-    }
-
-    samples.push({
+  const attributedTimes = new Set<number>()
+  const samples = new Map<string, ProbeSample>()
+  const smart = isSmartProxy(proxy)
+  const add = (url: string, time: number, delay: number) => {
+    if (!Number.isFinite(delay)) return
+    const timestamp = new Date(time).toISOString()
+    const key = JSON.stringify([url, smart ? timestamp.slice(0, 19) : timestamp])
+    const previous = samples.get(key)
+    if (previous && previous.timestamp > timestamp) return
+    samples.set(key, {
       nodeName,
-      testUrl,
-      timestamp: new Date(timestampMs).toISOString(),
-      delay: null,
-      success: false,
-      errorType: 'history_failed',
+      testUrl: url,
+      timestamp,
+      delay: delay > 0 ? delay : null,
+      success: delay > 0,
+      ...(delay > 0 ? {} : { errorType: 'history_failed' }),
     })
   }
 
-  if (isSmartProxy(proxy)) {
-    const rounds = new Map<string, ProbeSample>()
-
-    for (const sample of samples) {
-      rounds.set(sample.timestamp.slice(0, 19), sample)
+  // A URL bucket owns the matching unscoped entry, including discarded IPv6 probes.
+  for (const [url, bucket] of Object.entries(proxy.extra ?? {})) {
+    const ipv6 = isIpv6ProbeUrl(url)
+    for (const item of bucket.history ?? []) {
+      const time = Date.parse(item.time ?? '')
+      if (!Number.isFinite(time)) continue
+      attributedTimes.add(time)
+      if (!ipv6) add(url, time, Number(item.delay))
     }
-
-    return rounds.size ? [...rounds.values()] : undefined
   }
 
-  return samples.length ? samples : undefined
+  if (!isIpv6ProbeUrl(testUrl)) {
+    for (const item of proxy.history ?? []) {
+      const time = Date.parse(item.time ?? '')
+      if (Number.isFinite(time) && !attributedTimes.has(time))
+        add(testUrl, time, Number(item.delay))
+    }
+  }
+
+  return samples.size
+    ? [...samples.values()].sort((a, b) => a.timestamp.localeCompare(b.timestamp))
+    : undefined
 }
 
 export class MihomoClient {
   readonly #baseUrl: string
   readonly #secret: string
   readonly #fetch: typeof fetch
+  #excludedMetricsNames = new Set<string>()
 
   constructor(options: MihomoClientOptions) {
     this.#baseUrl = normalizeBaseUrl(options.baseUrl)
@@ -111,11 +111,28 @@ export class MihomoClient {
     this.#fetch = options.fetchImpl ?? fetch
   }
 
+  canStoreMetrics(name: string) {
+    return !builtinNames.has(name) && !this.#excludedMetricsNames.has(name)
+  }
+
   async discoverProxyNodes(testUrl?: string): Promise<DiscoveredProxyNode[]> {
     const data = await this.#requestJson<ProxiesResponse>('/proxies')
+    if (!data.proxies || typeof data.proxies !== 'object' || Array.isArray(data.proxies)) {
+      throw new Error('invalid Mihomo proxies response')
+    }
+    const proxies = data.proxies
+    const healthCheckedSmartGroups = getHealthCheckedSmartGroups(proxies)
+    this.#excludedMetricsNames = new Set(
+      Object.entries(proxies)
+        .filter(
+          ([name, proxy]) =>
+            isBuiltinProxy(name, proxy) ||
+            (isGroupProxy(proxy) && !healthCheckedSmartGroups.has(name)),
+        )
+        .map(([name]) => name),
+    )
     const providerData =
       (await this.#requestOptionalJson<ProxyProvidersResponse>('/providers/proxies')) ?? {}
-    const proxies = data.proxies ?? {}
     const providerProxies = new Map<string, MihomoProxy>()
     const groupNames = new Set<string>()
     const candidateNames = new Set<string>()
@@ -126,7 +143,7 @@ export class MihomoClient {
       }
 
       for (const proxy of provider.proxies ?? []) {
-        if (proxy.name && !isBuiltinProxy(proxy.name, proxy)) {
+        if (proxy.name && !isBuiltinProxy(proxy.name, proxy) && !isGroupProxy(proxy)) {
           providerProxies.set(proxy.name, proxy)
           candidateNames.add(proxy.name)
         }
@@ -166,10 +183,9 @@ export class MihomoClient {
       }
     }
 
-    for (const [name, proxy] of Object.entries(proxies)) {
-      if (!isGroupProxy(proxy) || !isSmartProxy(proxy) || isBuiltinProxy(name, proxy)) {
-        continue
-      }
+    for (const name of healthCheckedSmartGroups) {
+      const proxy = proxies[name]
+      if (isBuiltinProxy(name, proxy)) continue
 
       const historySamples = toHistorySamples(name, proxy, testUrl)
 
@@ -185,8 +201,13 @@ export class MihomoClient {
       })
     }
 
-    for (const proxy of Object.values(proxies)) {
-      if (!isGroupProxy(proxy) || !proxy.now || !proxy.all?.includes(proxy.now)) {
+    for (const [groupName, proxy] of Object.entries(proxies)) {
+      if (
+        !isGroupProxy(proxy) ||
+        (isSmartProxy(proxy) && !healthCheckedSmartGroups.has(groupName)) ||
+        !proxy.now ||
+        !proxy.all?.includes(proxy.now)
+      ) {
         continue
       }
 
@@ -202,46 +223,12 @@ export class MihomoClient {
         continue
       }
 
-      const node = discovered.get(name) ?? {
-        name,
-        type: proxies[name]?.type ?? providerProxies.get(name)?.type ?? null,
-        ...(proxies[name] ? {} : { probeable: false }),
-      }
-
-      discovered.set(name, {
-        ...node,
-        historySamples: [...(node.historySamples ?? []), ...historySamples],
-      })
+      discovered.set(name, { name, type: null, probeable: false, historySamples })
     }
 
-    return [...discovered.values()]
-      .filter((node) => {
-        const proxy = proxies[node.name] ?? providerProxies.get(node.name)
-
-        if (proxy) {
-          return true
-        }
-
-        return Boolean(node.historySamples?.length)
-      })
-      .map((node) => {
-        const proxy = proxies[node.name] ?? providerProxies.get(node.name)
-
-        return {
-          ...node,
-          type: proxy?.type ?? node.type,
-        }
-      })
-      .filter((node) => {
-        const proxy = proxies[node.name] ?? providerProxies.get(node.name)
-
-        return (
-          !isBuiltinProxy(node.name, proxy) &&
-          (!(groupNames.has(node.name) || isGroupProxy(proxy)) ||
-            (isSmartProxy(proxy) && Boolean(node.historySamples?.length)))
-        )
-      })
-      .sort((prev, next) => prev.name.localeCompare(next.name, 'zh-Hans-CN'))
+    return [...discovered.values()].sort((prev, next) =>
+      prev.name.localeCompare(next.name, 'zh-Hans-CN'),
+    )
   }
 
   async probeNode(

@@ -1,12 +1,18 @@
 import { can } from '@/assembly/backend'
 import { useStorage } from '@/composables/use-storage'
-import { IPV6_TEST_URL, NOT_CONNECTED, PROXY_TYPE, TEST_URL } from '@/constant'
+import { NOT_CONNECTED, PROXY_TYPE, TEST_URL } from '@/constant'
 import { groupTestUrls, independentLatencyTest, speedtestUrl } from '@/store/settings'
 import type { Proxy, ProxyProvider } from '@/types'
 import { computed, effectScope, ref, toValue, type ComputedRef, type MaybeRefOrGetter } from 'vue'
 
+import {
+  getHealthCheckedSmartGroups,
+  isIpv6ProbeUrl,
+} from '../../../packages/metrics-helper/src/proxyMonitoring.ts'
+
 export const proxyGroupList = ref<string[]>([])
 export const proxyMap = ref<Record<string, Proxy>>({})
+export const healthCheckedSmartGroups = computed(() => getHealthCheckedSmartGroups(proxyMap.value))
 export const IPv6Map = useStorage<Record<string, boolean>>('cache/ipv6-map', {})
 export const proxyProviederList = ref<ProxyProvider[]>([])
 const providerProxiesByName = computed(() => {
@@ -71,6 +77,27 @@ export const getSelectedProxyPath = (name: string) => {
 
 type TestUrl = ReturnType<typeof getIndependentTestUrl>
 
+export const filterIPv6History = (
+  history: Proxy['history'] | undefined,
+  ...proxies: (Proxy | undefined)[]
+) => {
+  const ipv6Samples = new Set<string>()
+  const normalSamples = new Set<string>()
+  const identity = ({ time, delay }: Proxy['history'][number]) =>
+    JSON.stringify([Date.parse(time), delay])
+  for (const proxy of proxies) {
+    for (const [url, bucket] of Object.entries(proxy?.extra ?? {})) {
+      const samples = isIpv6ProbeUrl(url) ? ipv6Samples : normalSamples
+      for (const item of bucket.history ?? []) samples.add(identity(item))
+    }
+  }
+  if (!ipv6Samples.size) return history
+  return history?.filter((item) => {
+    const key = identity(item)
+    return !ipv6Samples.has(key) || normalSamples.has(key)
+  })
+}
+
 const readHistory = (proxyName: string, testUrl: TestUrl) => {
   const path = getSelectedProxyPath(proxyName)
   const selected = path.at(-1)
@@ -111,7 +138,7 @@ const readHistory = (proxyName: string, testUrl: TestUrl) => {
     if (provider?.provider.testUrl) healthCheckUrls.add(provider.provider.testUrl)
     const selectedUrls = new Set(
       [...Object.entries(selected.extra ?? {}), ...Object.entries(providerNode?.extra ?? {})]
-        .filter(([url, bucket]) => url !== IPV6_TEST_URL && bucket.history?.length)
+        .filter(([url, bucket]) => !isIpv6ProbeUrl(url) && bucket.history?.length)
         .map(([url]) => url),
     )
 
@@ -137,7 +164,11 @@ const readHistory = (proxyName: string, testUrl: TestUrl) => {
   const history = selected.history?.length
     ? selected.history
     : (providerNode?.history ?? selected.history)
-  return { name: selected.name, url: '', history }
+  return {
+    name: selected.name,
+    url: '',
+    history: filterIPv6History(history, selected, providerNode),
+  }
 }
 
 const latencyScope = effectScope(true)
@@ -186,20 +217,23 @@ export const recordProxyLatency = (
   time: string,
   url: string,
   groupName?: string,
+  targetName?: string,
 ) => {
   const independent = getIndependentTestUrl(groupName)
-  const proxy = proxyMap.value[independent ? name : getNowProxyNodeName(name)]
+  const proxy = proxyMap.value[targetName ?? (independent ? name : getNowProxyNodeName(name))]
   if (!proxy) return
 
-  if (independent) {
-    proxy.extra ??= {}
-    const bucket = (proxy.extra[url] ??= { history: [], alive: true })
-    bucket.alive = delay > NOT_CONNECTED
-    bucket.history.push({ time, delay })
-  } else {
-    proxy.history ??= []
-    proxy.history.push({ time, delay })
+  const history = independent
+    ? ((proxy.extra ??= {})[url] ??= { history: [], alive: true }).history
+    : (proxy.history ??= [])
+  const timestamp = Date.parse(time)
+  if (history.some((item) => Date.parse(item.time) === timestamp && item.delay === delay)) return
+  const previous = history.at(-1)
+  history.push({ time, delay })
+  if (previous && Date.parse(previous.time) > timestamp) {
+    history.sort((a, b) => Date.parse(a.time) - Date.parse(b.time))
   }
+  if (independent) proxy.extra[url].alive = getLatencyFromHistory(history) > NOT_CONNECTED
 }
 
 export const getIPv6ByName = (proxyName: string) => {
@@ -216,12 +250,14 @@ export const getProxyGroupChains = (name: string) => {
   }
 
   const result = [name]
+  const visited = new Set(result)
 
   while (
     proxyNode.now &&
-    proxyNode.now !== proxyNode.name &&
+    !visited.has(proxyNode.now) &&
     proxyGroupList.value.includes(proxyNode.now)
   ) {
+    visited.add(proxyNode.now)
     result.push(proxyNode.now)
     proxyNode = proxyMap.value[proxyNode.now]
   }

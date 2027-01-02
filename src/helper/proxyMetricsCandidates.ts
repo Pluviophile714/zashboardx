@@ -1,17 +1,20 @@
+import { isGroupProxy } from '../../packages/metrics-helper/src/proxyMonitoring.ts'
+
 type MetricsProxy = { all?: string[]; type: string }
 
-export const isNonSmartMetricsGroup = (proxy?: MetricsProxy) =>
-  Array.isArray(proxy?.all) && proxy.type.replace(/[\s-]/g, '').toLowerCase() !== 'smart'
+export const canStoreProxyMetrics = (
+  name: string,
+  proxies: Record<string, MetricsProxy>,
+  healthCheckedSmartGroups: ReadonlySet<string>,
+) => !isGroupProxy(proxies[name]) || healthCheckedSmartGroups.has(name)
 
 export const getProxyMetricsCandidateNames = (
   proxies: Record<string, MetricsProxy>,
   name: string,
   smartOutbound: string,
   resolvedName: string,
+  healthCheckedSmartGroups: ReadonlySet<string>,
 ) =>
-  [...new Set([name, smartOutbound, resolvedName])].filter((candidate) => {
-    if (!candidate) return false
-
-    // Old helper versions stored non-Smart group history under the group name.
-    return !isNonSmartMetricsGroup(proxies[candidate])
-  })
+  [...new Set([name, smartOutbound, resolvedName])].filter(
+    (candidate) => candidate && canStoreProxyMetrics(candidate, proxies, healthCheckedSmartGroups),
+  )

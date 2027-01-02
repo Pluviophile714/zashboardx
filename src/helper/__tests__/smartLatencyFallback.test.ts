@@ -52,3 +52,18 @@ test('rejects unknown members, placeholder names, and cycles', () => {
   assert.equal(resolve({ recommended: 'Smart - Select' }), undefined)
   assert.equal(resolve({ recommended: 'Loop' }), undefined)
 })
+
+test('can walk Smart now through an ordinary group before rankings appear', () => {
+  const selected = { ...proxies, Aggregate: { ...proxies.Aggregate, now: 'Select' } }
+  assert.deepEqual(
+    resolveSmartFallbackSource(
+      'Aggregate',
+      selected,
+      () => false,
+      () => '',
+      () => '',
+      () => true,
+    ),
+    { name: 'Recommended', source: 'recommended' },
+  )
+})

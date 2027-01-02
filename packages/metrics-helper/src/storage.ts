@@ -84,9 +84,7 @@ const buildTimelineFromRows = (
   bucketCount: number,
   nowMs: number,
 ): ProbeTimeline => {
-  const normalizedNowMs = Math.floor(nowMs / 1000) * 1000
-  const windowStartMs = normalizedNowMs - windowSeconds * 1000
-  const jitterWindowStartMs = nowMs - windowSeconds * 1000
+  const windowStartMs = nowMs - windowSeconds * 1000
   const bucketSeconds = windowSeconds / bucketCount
   const bucketMs = bucketSeconds * 1000
   const accumulators: TimelineAccumulator[] = Array.from({ length: bucketCount }, () => ({
@@ -110,7 +108,7 @@ const buildTimelineFromRows = (
     if (!Number.isFinite(timestampMs)) continue
 
     if (
-      timestampMs >= jitterWindowStartMs &&
+      timestampMs >= windowStartMs &&
       timestampMs <= nowMs &&
       row.success === 1 &&
       row.delay !== null
@@ -122,13 +120,11 @@ const buildTimelineFromRows = (
       previousWindowDelay = row.delay
     }
 
-    if (timestampMs < windowStartMs || timestampMs > normalizedNowMs) continue
+    if (timestampMs < windowStartMs || timestampMs > nowMs) continue
 
-    const timestampSeconds = Math.floor(timestampMs / 1000)
-    const windowStartSeconds = Math.floor(windowStartMs / 1000)
     const bucketIndex = Math.min(
       bucketCount - 1,
-      Math.floor((timestampSeconds - windowStartSeconds) / bucketSeconds),
+      Math.floor((timestampMs - windowStartMs) / bucketMs),
     )
     const accumulator = accumulators[bucketIndex]
 
@@ -505,17 +501,16 @@ export class MetricsStorage {
       return this.#getNodeRollupTimeline(nodeName, windowSeconds, bucketCount, nowMs)
     }
 
-    const normalizedNowMs = Math.floor(nowMs / 1000) * 1000
-    const windowStartMs = normalizedNowMs - windowSeconds * 1000
+    const windowStartMs = nowMs - windowSeconds * 1000
     const windowStart = new Date(windowStartMs).toISOString()
-    const now = new Date(normalizedNowMs).toISOString()
+    const now = new Date(nowMs).toISOString()
     const rows = this.#prepare(
       `
         WITH bucketed AS (
           SELECT
             MIN(
               ?,
-              CAST((unixepoch(timestamp) - ?) / ? AS INTEGER)
+              CAST((unixepoch(timestamp, 'subsec') - ?) / ? AS INTEGER)
             ) AS bucket_index,
             id,
             timestamp,
@@ -572,7 +567,7 @@ export class MetricsStorage {
       `,
     ).all(
       bucketCount - 1,
-      Math.floor(windowStartMs / 1000),
+      windowStartMs / 1000,
       bucketSeconds,
       nodeName,
       windowStart,
@@ -930,9 +925,8 @@ export class MetricsStorage {
       }
     }
 
-    const normalizedNowMs = Math.floor(nowMs / 1000) * 1000
     const earliestWindowStart = new Date(
-      normalizedNowMs - TIMELINE_BUNDLE_PROFILES['24h'].windowSeconds * 1000,
+      nowMs - TIMELINE_BUNDLE_PROFILES['24h'].windowSeconds * 1000,
     ).toISOString()
     const now = new Date(nowMs).toISOString()
     const rows = this.#prepare(

@@ -1,22 +1,29 @@
 import { activeConnections } from '@/assembly/connections'
 import { smartOrderMap, smartWeightsMap } from '@/assembly/proxies/smart'
 import {
+  filterIPv6History,
   getIndependentTestUrl,
   getProbeHistory,
   getSelectedProxyPath,
+  healthCheckedSmartGroups,
   isProxyAvailabilityTracked,
   proxyMap,
 } from '@/assembly/proxies/state'
-import { NOT_CONNECTED, PROXY_TYPE } from '@/constant'
+import { NOT_CONNECTED } from '@/constant'
 import { getConnectionChains, getConnectionStart } from '@/helper'
 import { getProxyMetricsCandidateNames } from '@/helper/proxyMetricsCandidates'
 import { resolveSmartFallbackSource } from '@/helper/smartLatencyFallback'
-import { getLatestProxyMetricsSample, proxyMetricsMap } from '@/store/proxyMetrics'
+import {
+  getLatestProxyMetricsSample,
+  proxyMetricsAvailable,
+  proxyMetricsMap,
+} from '@/store/proxyMetrics'
+import { isSmartProxy } from '../../../packages/metrics-helper/src/proxyMonitoring.ts'
 
 export const getTopSmartNode = (groupName: string) => {
   const group = proxyMap.value[groupName]
 
-  if (group?.type.toLowerCase() !== PROXY_TYPE.Smart) return ''
+  if (!isSmartProxy(group)) return ''
 
   const order = smartOrderMap.value[groupName]
 
@@ -64,7 +71,7 @@ export const getActiveConnectionOutbound = (groupName: string) => {
 export const getSmartOutbound = (groupName: string) => {
   const group = proxyMap.value[groupName]
 
-  if (group?.type.toLowerCase() !== PROXY_TYPE.Smart) return ''
+  if (!isSmartProxy(group)) return ''
 
   return getActiveConnectionOutbound(groupName) || getTopSmartNode(groupName)
 }
@@ -90,6 +97,23 @@ const getScopedDelay = (name: string, groupName?: string) => {
   return { delay, name: probe?.name, exact: testUrl && probe?.url === testUrl.url }
 }
 
+export const getSelectedSmart = (name: string) => getSelectedProxyPath(name).find(isSmartProxy)
+
+export const getUnmonitoredSmart = (name: string) => {
+  const smart = getSelectedSmart(name)
+  if (smart && !healthCheckedSmartGroups.value.has(smart.name)) return smart
+}
+
+export const getSmartLeaf = (name: string) =>
+  resolveSmartFallbackSource(
+    name,
+    proxyMap.value,
+    () => false,
+    getActiveConnectionOutbound,
+    getTopSmartNode,
+    isProxyAvailabilityTracked,
+  )?.name
+
 export const getSmartFallbackSource = (name: string, groupName?: string) => {
   const testUrl = getIndependentTestUrl(groupName)
   const url = testUrl?.strict ? testUrl.url : undefined
@@ -97,11 +121,12 @@ export const getSmartFallbackSource = (name: string, groupName?: string) => {
     name,
     proxyMap.value,
     (smartName) => {
+      if (!healthCheckedSmartGroups.value.has(smartName)) return false
+      if (getMetricsDelay(smartName) !== undefined) return true
       const group = proxyMap.value[smartName]
-      if (getMetricsDelay(smartName, url) !== undefined || (!url && group.history?.length))
-        return true
-      const probe = getScopedDelay(smartName, groupName)
-      return probe.name === smartName && probe.delay !== undefined
+      if (filterIPv6History(group.history, group)?.length) return true
+      const scoped = getScopedDelay(smartName, groupName)
+      return scoped.name === smartName && scoped.delay !== undefined
     },
     getActiveConnectionOutbound,
     getTopSmartNode,
@@ -115,11 +140,15 @@ export const getSmartFallbackSource = (name: string, groupName?: string) => {
 export const getProxyDisplayLatency = (name: string, groupName?: string) => {
   if (!name || !isProxyAvailabilityTracked(name)) return
   const probe = getScopedDelay(name, groupName)
-  if (probe.exact && probe.delay !== undefined) return { delay: probe.delay }
+  const unmonitoredSmart = getUnmonitoredSmart(name)
+  const ownUnmonitoredProbe = unmonitoredSmart && probe.name === unmonitoredSmart.name
+  if (!unmonitoredSmart && probe.exact && probe.delay !== undefined) return { delay: probe.delay }
 
   const testUrl = getIndependentTestUrl(groupName)
   const url = testUrl?.strict ? testUrl.url : undefined
-  const smartSource = getSmartFallbackSource(name, groupName)
+  const smartSource = unmonitoredSmart
+    ? (getSmartFallbackSource(name) ?? getSmartFallbackSource(name, groupName))
+    : getSmartFallbackSource(name, groupName)
   if (smartSource) {
     const fallback = getScopedDelay(smartSource.name, groupName)
     const delay = fallback.exact
@@ -129,21 +158,26 @@ export const getProxyDisplayLatency = (name: string, groupName?: string) => {
   }
 
   const path = getSelectedProxyPath(name)
-  const smart = path.find((proxy) => proxy.type.toLowerCase() === PROXY_TYPE.Smart)
+  const smart = getSelectedSmart(name)
   const candidates = getProxyMetricsCandidateNames(
     proxyMap.value,
     smart?.name ?? name,
     '',
     path.at(-1)?.name ?? name,
+    healthCheckedSmartGroups.value,
   )
   for (const candidate of candidates) {
     const delay = getMetricsDelay(candidate, url)
     if (delay !== undefined) return { delay }
     if (candidate === smart?.name && !url) {
-      const ownDelay = probe.name === candidate ? probe.delay : smart.history?.at(-1)?.delay
+      const ownDelay =
+        probe.name === candidate
+          ? probe.delay
+          : filterIPv6History(smart.history, smart)?.at(-1)?.delay
       if (ownDelay !== undefined) return { delay: ownDelay }
     }
   }
 
+  if (ownUnmonitoredProbe && proxyMetricsAvailable.value) return
   return probe.delay === undefined ? undefined : { delay: probe.delay }
 }

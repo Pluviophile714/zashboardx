@@ -183,9 +183,6 @@ export const openProxyMetricsEvents = (
   return () => source.close()
 }
 
-const proxyMetricsSampleQueue: ProxyMetricsSample[] = []
-let proxyMetricsSampleFlushTimer: ReturnType<typeof window.setTimeout> | undefined
-
 const parseTimestamp = (timestamp?: string | null) => {
   const parsed = timestamp ? Date.parse(timestamp) : Number.NaN
 
@@ -690,6 +687,7 @@ export const fetchProxyMetricsDetailsAPI = async (
   limit = 30,
   snapshotAt?: string,
   timeout = 12_000,
+  fresh = false,
 ): Promise<ProxyMetricsDetailsResponse | null> => {
   if (!nodeName) {
     return null
@@ -710,6 +708,7 @@ export const fetchProxyMetricsDetailsAPI = async (
       params.set('asOf', snapshotAt)
     }
 
+    if (fresh) params.set('fresh', '1')
     const response = await fetch(`/api/metrics/details?${params.toString()}`, {
       cache: 'no-store',
       signal: controller.signal,
@@ -807,63 +806,39 @@ export const fetchProxyMetricsDetailsAPI = async (
   }
 }
 
-const sendProxyMetricsSamplesAPI = async (samples: ProxyMetricsSample[], timeout = 3000) => {
-  if (!samples.length) {
-    return
-  }
+export const postProxyMetricsSamplesAPI = async (samples: ProxyMetricsSample[], timeout = 3000) => {
+  if (!samples.length) return null
 
   const controller = new AbortController()
   const timeoutId = window.setTimeout(() => controller.abort(), timeout)
 
   try {
-    await fetch('/api/metrics/samples', {
+    const response = await fetch('/api/metrics/samples?window=24h', {
       body: JSON.stringify({ samples }),
       cache: 'no-store',
-      headers: {
-        'content-type': 'application/json',
-      },
+      headers: { 'content-type': 'application/json' },
       method: 'POST',
       signal: controller.signal,
     })
+    if (!response.ok) return null
+    const data = (await response.json()) as {
+      nodes?: Record<string, ProxyMetricsNode>
+      generatedAt?: string
+    }
+    const generatedAt = data.generatedAt
+    if (!data.nodes || !generatedAt || !Number.isFinite(Date.parse(generatedAt))) return null
+    return {
+      generatedAt,
+      nodes: Object.fromEntries(
+        Object.entries(data.nodes).map(([name, node]) => [
+          name,
+          normalizeMetricsNode(node, generatedAt),
+        ]),
+      ),
+    }
   } catch {
-    // Metrics collection is best-effort; latency testing should never block on it.
+    return null
   } finally {
     window.clearTimeout(timeoutId)
-  }
-}
-
-const flushProxyMetricsSampleQueue = (timeout = 3000) => {
-  if (proxyMetricsSampleFlushTimer) {
-    window.clearTimeout(proxyMetricsSampleFlushTimer)
-    proxyMetricsSampleFlushTimer = undefined
-  }
-
-  const samples = proxyMetricsSampleQueue.splice(0, 1000)
-
-  void sendProxyMetricsSamplesAPI(samples, timeout)
-
-  if (proxyMetricsSampleQueue.length) {
-    proxyMetricsSampleFlushTimer = window.setTimeout(() => {
-      flushProxyMetricsSampleQueue(timeout)
-    }, 500)
-  }
-}
-
-export const postProxyMetricsSamplesAPI = async (samples: ProxyMetricsSample[], timeout = 3000) => {
-  if (!samples.length) {
-    return
-  }
-
-  proxyMetricsSampleQueue.push(...samples)
-
-  if (proxyMetricsSampleQueue.length >= 100) {
-    flushProxyMetricsSampleQueue(timeout)
-    return
-  }
-
-  if (!proxyMetricsSampleFlushTimer) {
-    proxyMetricsSampleFlushTimer = window.setTimeout(() => {
-      flushProxyMetricsSampleQueue(timeout)
-    }, 500)
   }
 }

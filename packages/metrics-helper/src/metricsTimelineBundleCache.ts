@@ -37,8 +37,7 @@ type MetricsTimelineBundleCacheOptions = {
 }
 
 type WorkerResponse =
-  | { ok: true; snapshot: MetricsTimelineBundleSnapshot }
-  | { error: string; ok: false }
+  { ok: true; snapshot: MetricsTimelineBundleSnapshot } | { error: string; ok: false }
 
 export class MetricsTimelineBundleCache {
   readonly #activeRefreshMs: number
@@ -96,11 +95,12 @@ export class MetricsTimelineBundleCache {
     return this.#snapshots.get(nodeName) ?? null
   }
 
-  markDirty() {
+  markDirty(nodeNames?: ReadonlySet<string>) {
     const nowMs = this.#now()
     const refreshes: Promise<unknown>[] = []
 
     for (const [key, request] of this.#requests) {
+      if (nodeNames && !nodeNames.has(request.nodeName)) continue
       if (nowMs - (this.#lastAccess.get(key) ?? 0) > this.#activeRefreshMs) continue
 
       this.#dirty.add(key)

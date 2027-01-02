@@ -125,7 +125,6 @@ import {
   getHistoryByName,
   getIPv6ByName,
   getNowProxyNodeName,
-  getTestUrl,
   proxyLatencyTest,
   proxyMap,
 } from '@/assembly/proxies'
@@ -143,7 +142,7 @@ import {
   getProxyMetricsDetailsSnapshot,
   getProxyMetricsTimelineCacheKey,
   hasProxyMetricsOneHourSamplesReady,
-  invalidateProxyMetricsTimeline,
+  proxyMetricsAvailable,
   proxyMetricsMap,
   proxyMetricsLiveConnected,
   proxyMetricsFallback,
@@ -162,6 +161,7 @@ import type {
   ProxyMetricsTimelineWindow,
 } from '@/api/metricsHelper'
 import { smartWeightsMap } from '@/assembly/proxies/smart'
+import { healthCheckedSmartGroups } from '@/assembly/proxies/state'
 import dayjs from 'dayjs'
 import type { Instance } from 'tippy.js'
 import { twMerge } from 'tailwind-merge'
@@ -174,7 +174,13 @@ import {
   type LatencyTimelineChartState,
 } from './latencyTimelineChart'
 import ProxyIcon from './ProxyIcon.vue'
-import { getSmartFallbackSource, getSmartOutbound } from './smartOutbound'
+import {
+  getSelectedSmart,
+  getSmartFallbackSource,
+  getSmartLeaf,
+  getSmartOutbound,
+  getUnmonitoredSmart,
+} from './smartOutbound'
 
 const LATENCY_DETAIL_SEGMENTS = 30
 const LATENCY_BAR_SEGMENTS = LATENCY_DETAIL_SEGMENTS
@@ -216,7 +222,8 @@ const typeDescription = computed(() => {
   const type = typeFormatter(node.value.type)
   const smartUsage = smartWeightsMap.value[props.groupName ?? '']?.[props.name]
   const smartDesc = smartUsage ? t(smartUsage) : ''
-  const isV6 = IPv6test.value && getIPv6ByName(node.value.name) ? 'IPv6' : ''
+  const ipv6Name = smartMetricsSource.value?.name ?? node.value.name
+  const isV6 = IPv6test.value && getIPv6ByName(ipv6Name) ? 'IPv6' : ''
   const isUDP = node.value.udp ? (node.value.xudp ? 'xudp' : 'udp') : ''
 
   return [type, isUDP, smartDesc, isV6].filter(Boolean).join(isSmallCard.value ? '/' : ' / ')
@@ -502,7 +509,9 @@ const getSharedMetricsResolution = () => {
   return null
 }
 
-const smartMetricsSource = computed(() => getSmartFallbackSource(props.name))
+const smartMetricsSource = computed(
+  () => getSmartFallbackSource(props.name) ?? getSmartFallbackSource(props.name, props.groupName),
+)
 const smartMetricsSourceLabel = computed(() => {
   const source = smartMetricsSource.value
   if (!source) return
@@ -514,10 +523,30 @@ const smartMetricsSourceLabel = computed(() => {
 const getMetricsCandidateNames = () => {
   if (smartMetricsSource.value) return [smartMetricsSource.value.name]
 
-  const resolvedName = getNowProxyNodeName(props.name)
-  const smartOutbound = getSmartOutbound(resolvedName || props.name) || getSmartOutbound(props.name)
+  const borrowed = getUnmonitoredSmart(props.name)
+  if (borrowed) {
+    const leaf = getSmartLeaf(borrowed.name)
+    return leaf ? [leaf] : []
+  }
 
-  return getProxyMetricsCandidateNames(proxyMap.value, props.name, smartOutbound, resolvedName)
+  const resolvedName = getNowProxyNodeName(props.name)
+  const smartName = getSelectedSmart(props.name)?.name ?? props.name
+  const smartOutbound = getSmartOutbound(smartName)
+
+  return getProxyMetricsCandidateNames(
+    proxyMap.value,
+    smartName,
+    smartOutbound,
+    resolvedName,
+    healthCheckedSmartGroups.value,
+  )
+}
+
+const getLocalLatencySourceName = () => {
+  if (smartMetricsSource.value) return smartMetricsSource.value.name
+  if (proxyMetricsAvailable.value && getUnmonitoredSmart(props.name))
+    return getMetricsCandidateNames()[0]
+  return props.name
 }
 
 const getR5sLatencySampleSourceName = () =>
@@ -553,8 +582,9 @@ const getLatencyStabilityHistory = () => {
     return []
   }
 
-  const source = smartMetricsSource.value
-  const history = getHistoryByName(source?.name ?? props.name, source ? undefined : props.groupName)
+  const source = getLocalLatencySourceName()
+  if (!source) return []
+  const history = getHistoryByName(source, source === props.name ? props.groupName : undefined)
   return (history ?? []).map((item, index) => ({
     delay: item.delay,
     identity: `local:${item.time}:${item.delay}:${index}`,
@@ -757,11 +787,12 @@ const getLatencyTimelineChartState = (
 
 const getLocalLatencyDetailsHistory = () => {
   const cutoff = Date.now() - LATENCY_DETAILS_LOCAL_MAX_AGE
-  const source = smartMetricsSource.value
+  const source = getLocalLatencySourceName()
+  if (!source) return []
 
   return getDisplayHistoryByName(
-    source?.name ?? props.name,
-    source ? undefined : props.groupName,
+    source,
+    source === props.name ? props.groupName : undefined,
     LATENCY_AVAILABILITY_MAX_SAMPLES,
   ).filter((item) => {
     const timestamp = Date.parse(item.time)
@@ -807,7 +838,7 @@ const getLatencyDetailsHistorySource = () => {
   return {
     history: getLocalLatencyDetailsHistory(),
     label: '本机近30次',
-    sourceName: smartMetricsSource.value?.name ?? props.name,
+    sourceName: getLocalLatencySourceName() ?? '',
   }
 }
 
@@ -1793,14 +1824,11 @@ const handlerLatencyTest = async () => {
 
   isLatencyTesting.value = true
   try {
-    await proxyLatencyTest(props.name, getTestUrl(props.groupName))
+    await proxyLatencyTest(props.name, { groupName: props.groupName })
   } catch {
     // The existing latency notification reports the failure.
   } finally {
     isLatencyTesting.value = false
-    for (const name of getMetricsCandidateNames()) {
-      invalidateProxyMetricsTimeline(name)
-    }
   }
 
   if ([PROXY_SORT_TYPE.LATENCY_ASC, PROXY_SORT_TYPE.LATENCY_DESC].includes(proxySortType.value)) {

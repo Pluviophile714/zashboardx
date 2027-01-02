@@ -1,3 +1,5 @@
+import { isGroupProxy, isSmartProxy } from '../../packages/metrics-helper/src/proxyMonitoring.ts'
+
 type ProxyEntry = { type: string; now?: string; all?: string[] }
 
 export const resolveSmartFallbackSource = (
@@ -8,36 +10,36 @@ export const resolveSmartFallbackSource = (
   getRecommendedMember: (name: string) => string,
   hasNodeSamples: (name: string) => boolean,
 ) => {
-  const walk = (start: string, next: (name: string, proxy: ProxyEntry) => string | undefined) => {
-    const visited = new Set<string>()
-    let current = start
-    while (current && !visited.has(current) && Object.hasOwn(proxies, current)) {
-      visited.add(current)
-      const following = next(current, proxies[current])
-      if (!following) return current
-      current = following
+  const visited = new Set<string>()
+  let smart = name
+  while (smart && Object.hasOwn(proxies, smart) && !isSmartProxy(proxies[smart])) {
+    if (visited.has(smart)) return
+    visited.add(smart)
+    smart = proxies[smart].now ?? ''
+  }
+  if (!Object.hasOwn(proxies, smart) || !isSmartProxy(proxies[smart]) || hasOwnSamples(smart))
+    return
+
+  const walk = (node: string, path: ReadonlySet<string>): string | undefined => {
+    if (!node || path.has(node) || !Object.hasOwn(proxies, node)) return
+    const proxy = proxies[node]
+    if (!isGroupProxy(proxy)) return hasNodeSamples(node) ? node : undefined
+
+    const nextPath = new Set(path).add(node)
+    if (isSmartProxy(proxy)) {
+      const active = walk(getActiveOutbound(node), nextPath)
+      if (active) return active
+      const member = getRecommendedMember(node)
+      if (proxy.all?.includes(member)) {
+        const recommended = walk(member, nextPath)
+        if (recommended) return recommended
+      }
     }
-    return ''
+    return walk(proxy.now ?? '', nextPath)
   }
 
-  const isSmart = (proxy?: ProxyEntry) => proxy?.type.toLowerCase() === 'smart'
-  const smart = walk(name, (_, proxy) => (isSmart(proxy) ? undefined : proxy.now))
-  if (!smart || !isSmart(proxies[smart]) || hasOwnSamples(smart)) return
-
-  const active = getActiveOutbound(smart)
-  const isLeaf = (node: string) =>
-    Object.hasOwn(proxies, node) && !Array.isArray(proxies[node].all) && !isSmart(proxies[node])
-
-  if (active && isLeaf(active) && hasNodeSamples(active)) {
-    return { name: active, source: 'active' as const }
-  }
-
-  const recommended = walk(smart, (group, proxy) => {
-    if (!isSmart(proxy)) return proxy.now
-    const member = getRecommendedMember(group)
-    return proxy.all?.includes(member) ? member : undefined
-  })
-  if (recommended && isLeaf(recommended) && hasNodeSamples(recommended)) {
-    return { name: recommended, source: 'recommended' as const }
-  }
+  const active = walk(getActiveOutbound(smart), new Set(visited).add(smart))
+  if (active) return { name: active, source: 'active' as const }
+  const recommended = walk(smart, visited)
+  if (recommended) return { name: recommended, source: 'recommended' as const }
 }

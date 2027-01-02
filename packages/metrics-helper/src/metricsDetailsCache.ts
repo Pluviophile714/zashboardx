@@ -100,11 +100,12 @@ export class MetricsDetailsCache {
     return this.#snapshots.get(getCacheKey(request)) ?? null
   }
 
-  markDirty() {
+  markDirty(nodeNames?: ReadonlySet<string>) {
     const nowMs = this.#now()
     const refreshes: Promise<unknown>[] = []
 
     for (const [key, request] of this.#requests) {
+      if (nodeNames && !nodeNames.has(request.nodeName)) continue
       if (nowMs - (this.#lastAccess.get(key) ?? 0) > this.#activeRefreshMs) {
         continue
       }

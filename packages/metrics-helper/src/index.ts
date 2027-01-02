@@ -68,6 +68,7 @@ const runner = new ProbeRunner({
   storageWorker,
 })
 const server = createMetricsServer({
+  canStoreMetrics: (name) => client.canStoreMetrics(name),
   storage,
   detailsCache,
   health,

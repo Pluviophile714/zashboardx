@@ -8,6 +8,11 @@ import type { ProxyMetricsNode, ProxyMetricsSample } from '../../api/metricsHelp
 import type { Proxy, ProxyProvider } from '../../types/index.d.ts'
 
 const settings = {
+  automaticDisconnection: ref(false),
+  iconReflectList: ref([]),
+  IPv6test: ref(false),
+  speedtestMode: ref('dashboard'),
+  speedtestTimeout: ref(2000),
   groupTestUrls: ref<{ name: string; url: string }[]>([]),
   independentLatencyTest: ref(true),
   speedtestUrl: ref(''),
@@ -33,6 +38,21 @@ const supportsIndependent = ref(true)
 const src = new URL('../../', import.meta.url)
 const proxiesFacadeUrl = new URL('assembly/proxies/index.ts', src)
 const noop = () => {}
+const kernel = {
+  proxies: {} as Record<string, Proxy>,
+  calls: [] as { name: string; url: string; group?: boolean }[],
+  groupResults: {} as Record<string, number>,
+  delay: 185,
+}
+const recordKernelProbe = (name: string, url: string, delay: number) => {
+  const target = kernel.proxies[name]
+  if (!target) return
+  const item = { time: new Date().toISOString(), delay }
+  target.history.push(item)
+  const bucket = (target.extra[url] ??= { history: [], alive: false })
+  bucket.history.push(item)
+  bucket.alive = delay > 0
+}
 
 // Run the actual state, Metrics store and composable with in-memory settings and connections.
 const modules = {
@@ -41,21 +61,39 @@ const modules = {
   'store/settings': settings,
   'assembly/connections': {
     activeConnections,
+    disconnectById: noop,
     connectionAccessor: () => ({ chains: (connection: { chains: string[] }) => connection.chains }),
   },
   'assembly/proxies/smart': {
     smartOrderMap,
+    initSmartWeights: noop,
     smartWeightsMap,
     smartLossMetricsByNameMap: ref({}),
     smartLossMetricsMap: ref({}),
   },
-  'assembly/proxies/clash': {},
   'assembly/proxies/actions': {
     flushSmartGroupWeights: noop,
     proxyProviderHealthCheck: noop,
     updateProxyProvider: noop,
   },
   'api/clash': {
+    deleteFixedProxyAPI: noop,
+    selectProxyAPI: noop,
+    fetchProxiesAPI: async () => ({ data: { proxies: structuredClone(kernel.proxies) } }),
+    fetchProxyProviderAPI: async () => ({ data: { providers: {} } }),
+    fetchProxyProviderLatencyAPI: () => assert.fail('fixture uses a top-level leaf'),
+    fetchProxyLatencyAPI: async (name: string, url: string) => {
+      kernel.calls.push({ name, url })
+      const delay = url === IPV6_TEST_URL ? 0 : kernel.delay
+      recordKernelProbe(name, url, delay)
+      return { status: 200, data: { delay } }
+    },
+    fetchProxyGroupLatencyAPI: async (name: string, url: string) => {
+      kernel.calls.push({ name, url, group: true })
+      for (const [member, delay] of Object.entries(kernel.groupResults))
+        recordKernelProbe(member, url, delay)
+      return { data: { ...kernel.groupResults } }
+    },
     fetchSmartGroupWeightsAPI: noop,
     fetchSmartWeightsAPI: noop,
     flushSmartGroupWeightsAPI: noop,
@@ -70,7 +108,7 @@ const modules = {
     hiddenGroupMap: ref({}),
   },
 }
-Object.assign(globalThis, { proxyAvailabilityTestModules: modules, window: {} })
+Object.assign(globalThis, { proxyAvailabilityTestModules: modules, window: globalThis })
 
 registerHooks({
   load(url, context, nextLoad) {
@@ -82,7 +120,9 @@ registerHooks({
   },
   resolve(specifier, context, nextResolve) {
     const fromProxiesFacade =
-      context.parentURL === proxiesFacadeUrl.href && specifier.startsWith('./')
+      [proxiesFacadeUrl.href, new URL('assembly/proxies/clash.ts', src).href].includes(
+        context.parentURL ?? '',
+      ) && specifier.startsWith('./')
     if (!specifier.startsWith('@/') && !fromProxiesFacade) return nextResolve(specifier, context)
     const name = fromProxiesFacade ? 'assembly/proxies/' + specifier.slice(2) : specifier.slice(2)
     const mocked = modules[name as keyof typeof modules]
@@ -113,13 +153,24 @@ const {
   isProxyAvailabilityTracked,
   recordProxyLatency,
 } = await import('../../assembly/proxies/state.ts')
-const { getDisplayHistoryByName, hasDisplayHistoryByName } =
-  await import('../../assembly/proxies/index.ts')
-const { IPV6_TEST_URL, TEST_URL } = await import('../../constant/index.ts')
+const {
+  getDisplayHistoryByName,
+  hasDisplayHistoryByName,
+  proxyLatencyTest,
+  proxyGroupLatencyTest,
+} = await import('../../assembly/proxies/index.ts')
+const { IPV6_TEST_URL, SPEEDTEST_MODE, TEST_URL } = await import('../../constant/index.ts')
 const { useRenderProxyList } = await import('../../composables/use-render-proxy-list.ts')
-const { getProxyDisplayLatency } = await import('../../components/proxies/smartOutbound.ts')
-const { getProxyMetricsSamplesCacheKey, proxyMetricsMap, proxyMetricsSamplesMap } =
-  await import('../../store/proxyMetrics.ts')
+const { getProxyDisplayLatency, getSmartFallbackSource } =
+  await import('../../components/proxies/smartOutbound.ts')
+const {
+  getProxyMetricsSamplesCacheKey,
+  proxyMetricsAvailable,
+  proxyMetricsMap,
+  proxyMetricsSamplesMap,
+  proxyMetricsTimelineMap,
+  refreshProxyMetricsTimeline,
+} = await import('../../store/proxyMetrics.ts')
 
 const healthUrl = 'https://cp.cloudflare.com/generate_204'
 const time = '2026-12-30T02:00:00.000Z'
@@ -139,6 +190,7 @@ const group = (name: string, all: string[], options: Partial<Proxy> = {}) =>
 const summary = (lastDelay: number, options: Partial<ProxyMetricsNode> = {}) =>
   ({
     sampleCount: 1,
+    coverageSeconds: 3600,
     lastDelay,
     lastSampleAt: time,
     lastSuccessAt: time,
@@ -153,8 +205,180 @@ const sample = (nodeName: string, testUrl: string, delay: number): ProxyMetricsS
 })
 const latency = (name: string, groupName?: string) => getProxyDisplayLatency(name, groupName)?.delay
 
+const setupBorrowedGroup = () => {
+  const now = new Date().toISOString()
+  kernel.proxies = {
+    Google: group('Google', ['Aggregate', 'Other', 'DIRECT', 'REJECT'], { testUrl: healthUrl }),
+    Aggregate: group('Aggregate', ['Nested'], {
+      type: 'Smart',
+      now: 'Smart - Select',
+      history: [{ time: now, delay: 0 }],
+      extra: {
+        [IPV6_TEST_URL]: { alive: false, history: [{ time: now, delay: 0 }] },
+        [healthUrl]: bucket(999),
+      },
+    }),
+    Nested: group('Nested', ['Leaf']),
+    Leaf: proxy('Leaf', { history: probed(75), extra: { [healthUrl]: bucket(75) } }),
+    Other: proxy('Other', { history: probed(84), extra: { [healthUrl]: bucket(84) } }),
+    DIRECT: proxy('DIRECT', { type: 'Direct' }),
+    REJECT: proxy('REJECT', { type: 'Reject' }),
+  }
+  proxyMap.value = structuredClone(kernel.proxies)
+  smartOrderMap.value = { Aggregate: { Nested: 1 } }
+}
+
+test('single Smart card waits for the leaf POST and preserves its complete strip', async (t) => {
+  setupBorrowedGroup()
+  settings.IPv6test.value = true
+  proxyMetricsAvailable.value = true
+  const key = getProxyMetricsSamplesCacheKey('Leaf', '1h', 200)
+  const history = Array.from({ length: 30 }, (_, index) => ({
+    ...sample('Leaf', healthUrl, 75),
+    timestamp: new Date(Date.now() - (30 - index) * 55_000).toISOString(),
+  }))
+  proxyMetricsMap.value = { Leaf: summary(75), Aggregate: summary(0, { lastFailureAt: time }) }
+  proxyMetricsSamplesMap.value = {
+    [key]: history,
+    [getProxyMetricsSamplesCacheKey('Aggregate', '1h', 200)]: [sample('Aggregate', healthUrl, 0)],
+  }
+  const posted = Promise.withResolvers<ProxyMetricsSample[]>()
+  const commit = Promise.withResolvers<void>()
+  let timelineReads = 0
+  let committed = false
+  t.mock.method(globalThis, 'fetch', async (url: string, options?: RequestInit) => {
+    if (options?.method === 'POST') {
+      const { samples } = JSON.parse(String(options.body)) as { samples: ProxyMetricsSample[] }
+      posted.resolve(samples)
+      await commit.promise
+      committed = true
+      return Response.json({
+        generatedAt: new Date().toISOString(),
+        nodes: {
+          Leaf: summary(185, {
+            sampleCount: 1448,
+            lastSampleAt: samples[0].timestamp,
+            recentSamples: [...history.slice(1), ...samples],
+          }),
+        },
+      })
+    }
+    assert.match(url, /timeline.*node=Leaf/)
+    timelineReads++
+    const now = Date.now()
+    const at = new Date(now).toISOString()
+    return Response.json({
+      nodeName: 'Leaf',
+      snapshotAt: at,
+      generatedAt: at,
+      windowSeconds: 3600,
+      bucketSeconds: 60,
+      buckets: Array.from({ length: 60 }, (_, index) => {
+        const count = committed && index === 59 ? 1 : 0
+        return {
+          start: new Date(now - (60 - index) * 60_000).toISOString(),
+          end: new Date(now - (59 - index) * 60_000).toISOString(),
+          sampleCount: count,
+          successCount: count,
+          failureCount: 0,
+          avgDelay: count ? 185 : null,
+          minDelay: count ? 185 : null,
+          maxDelay: count ? 185 : null,
+          jitter: null,
+        }
+      }),
+    })
+  })
+  await refreshProxyMetricsTimeline('Leaf', { window: '1h', force: true })
+  assert.equal(latency('Aggregate', 'Google'), 75)
+  const request = proxyLatencyTest('Aggregate', { groupName: 'Google' })
+  const samples = await posted.promise
+  try {
+    assert.deepEqual(kernel.calls, [
+      { name: 'Leaf', url: IPV6_TEST_URL },
+      { name: 'Leaf', url: healthUrl },
+    ])
+    assert.deepEqual(
+      samples.map(({ nodeName, testUrl, delay, success }) => [nodeName, testUrl, delay, success]),
+      [['Leaf', healthUrl, 185, true]],
+    )
+    assert.equal(samples[0].timestamp, kernel.proxies.Leaf.extra[healthUrl].history.at(-1)?.time)
+    assert.equal(timelineReads, 1)
+    assert.equal(proxyMetricsSamplesMap.value[key].length, 30)
+  } finally {
+    commit.resolve()
+    await request
+  }
+  assert.deepEqual(getSmartFallbackSource('Aggregate'), { name: 'Leaf', source: 'recommended' })
+  assert.equal(proxyMetricsSamplesMap.value[key].length, 31)
+  assert.equal(
+    proxyMetricsSamplesMap.value[key].slice(-30).every(({ success }) => success),
+    true,
+  )
+  assert.equal(proxyMetricsMap.value.Leaf.sampleCount, 1448)
+  assert.equal(latency('Aggregate', 'Google'), 185)
+  assert.equal(timelineReads, 2)
+  assert.equal(Object.values(proxyMetricsTimelineMap.value)[0].buckets.at(-1)?.sampleCount, 1)
+})
+
+for (const mode of ['DASHBOARD', 'GROUP'] as const) {
+  test('Selector ' + mode + ' testing posts only eligible, measured targets', async (t) => {
+    setupBorrowedGroup()
+    settings.speedtestMode.value = SPEEDTEST_MODE[mode]
+    settings.independentLatencyTest.value = mode === 'GROUP'
+    settings.IPv6test.value = mode === 'GROUP'
+    kernel.groupResults = { Aggregate: 999, Other: 92, DIRECT: 1, REJECT: 0 }
+    const samples: ProxyMetricsSample[] = []
+    t.mock.method(globalThis, 'fetch', async (_: string, options?: RequestInit) => {
+      samples.push(...JSON.parse(String(options?.body)).samples)
+      return Response.json({ generatedAt: new Date().toISOString(), nodes: {} })
+    })
+    await proxyGroupLatencyTest('Google')
+    const url = mode === 'GROUP' ? healthUrl : TEST_URL
+    assert.equal(
+      kernel.calls.some((call) => call.group),
+      mode === 'GROUP',
+    )
+    assert.ok(kernel.calls.some((call) => call.name === 'Leaf' && call.url === url && !call.group))
+    assert.ok(kernel.calls.every((call) => call.name !== 'Aggregate'))
+    assert.ok(kernel.calls.every((call) => !call.group || call.url !== IPV6_TEST_URL))
+    assert.deepEqual(samples.map(({ nodeName }) => nodeName).sort(), ['Leaf', 'Other'])
+    assert.ok(samples.every(({ testUrl }) => testUrl === url))
+    assert.equal(samples.find(({ nodeName }) => nodeName === 'Leaf')?.delay, 185)
+    const list = useRenderProxyList(
+      computed(() => proxyMap.value.Google.all ?? []),
+      'Google',
+    )
+    assert.equal(list.proxiesCount.value, '2/2')
+  })
+}
+
+test('continues to display core measurements when Metrics is unavailable and ignores IPv6-only history', async (t) => {
+  setupBorrowedGroup()
+  settings.independentLatencyTest.value = false
+  settings.IPv6test.value = true
+  t.mock.method(globalThis, 'fetch', async () => new Response(null, { status: 503 }))
+  await proxyLatencyTest('Aggregate', { groupName: 'Google' })
+  assert.equal(proxyMetricsAvailable.value, false)
+  assert.equal(latency('Aggregate', 'Google'), 185)
+  assert.deepEqual(
+    getHistoryByName('Leaf').map(({ delay }) => delay),
+    [75, 185],
+  )
+  await proxyLatencyTest('Other', { groupName: 'Google' })
+  assert.equal(latency('Other', 'Google'), 185)
+})
+
 beforeEach(() => {
   proxyMap.value = {}
+  kernel.proxies = {}
+  kernel.calls = []
+  kernel.groupResults = {}
+  kernel.delay = 185
+  settings.speedtestMode.value = SPEEDTEST_MODE.DASHBOARD
+  settings.IPv6test.value = false
+  proxyMetricsAvailable.value = false
+  proxyMetricsTimelineMap.value = {}
   proxyProviederList.value = []
   proxyMetricsMap.value = {}
   proxyMetricsSamplesMap.value = {}
@@ -402,7 +626,7 @@ test('excludes selected built-in branches from availability while keeping them s
 test('uses Smart own samples, the active connection, or the ranked leaf according to evidence', () => {
   proxyMap.value = {
     Proxy: group('Proxy', ['Nested']),
-    Nested: group('Nested', ['Smart']),
+    Nested: group('Nested', ['Smart'], { type: 'Fallback' }),
     Smart: group('Smart', ['Selected', 'Active'], { type: 'Smart', now: 'Smart - Select' }),
     Selected: group('Selected', ['Leaf']),
     Leaf: proxy('Leaf', { history: probed(73) }),
@@ -444,4 +668,36 @@ test('a stale selection or cycle cannot resolve to an unrelated sibling', () => 
   assert.equal(latency('A', 'B'), undefined)
   proxyMap.value.B.now = 'Missing'
   assert.equal(latency('A', 'B'), undefined)
+})
+
+test('counts an automatically checked, all-failure Smart as unavailable despite its healthy active leaf', () => {
+  const failedNames = Array.from({ length: 28 }, (_, index) => 'Failed ' + index)
+  const names = ['Expired Smart', ...failedNames, 'DIRECT', 'REJECT']
+  proxyMap.value = {
+    ...Object.fromEntries(failedNames.map((name) => [name, proxy(name, { history: probed(0) })])),
+    Selector: group('Selector', names),
+    Failover: group('Failover', ['Expired Smart', 'Healthy Smart'], { type: 'Fallback' }),
+    'Expired Smart': group('Expired Smart', ['Leaf'], { type: 'Smart', now: 'Smart - Select' }),
+    'Healthy Smart': group('Healthy Smart', ['Leaf'], { type: 'Smart', now: 'Smart - Select' }),
+    Leaf: proxy('Leaf', { history: probed(81) }),
+    DIRECT: proxy('DIRECT', { type: 'Direct' }),
+    REJECT: proxy('REJECT', { type: 'Reject' }),
+  }
+  activeConnections.value = [
+    { chains: ['Leaf', 'Expired Smart'], downloadSpeed: 1, uploadSpeed: 0 },
+  ]
+  proxyMetricsMap.value = {
+    'Expired Smart': summary(0, { sampleCount: 1436, lastSuccessAt: null, lastFailureAt: time }),
+    'Healthy Smart': summary(137, { sampleCount: 1436 }),
+  }
+  assert.equal(getSmartFallbackSource('Expired Smart'), undefined)
+  assert.equal(latency('Expired Smart', 'Selector'), 0)
+  assert.equal(latency('Healthy Smart'), 137)
+  assert.equal(
+    useRenderProxyList(
+      computed(() => names),
+      'Selector',
+    ).proxiesCount.value,
+    '0/29',
+  )
 })

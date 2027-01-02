@@ -116,8 +116,10 @@ export const handlerProxySelect = async (proxyGroupName: string, proxyName: stri
   }
 }
 
-export const proxyLatencyTest = (proxyName: string, url?: string, timeout?: number) =>
-  clash.proxyLatencyTest(proxyName, url, timeout)
+export const proxyLatencyTest = (
+  proxyName: string,
+  options?: Parameters<typeof clash.proxyLatencyTest>[1],
+) => clash.proxyLatencyTest(proxyName, options)
 
 export const proxyGroupLatencyTest = (proxyGroupName: string) =>
   clash.proxyGroupLatencyTest(proxyGroupName)

@@ -4,6 +4,7 @@ import type { MetricsAggregationCache } from './metricsCache.js'
 import type { MetricsDetailsCache } from './metricsDetailsCache.js'
 import type { MetricsUpdateHub } from './metricsEvents.js'
 import type { MetricsTimelineBundleCache } from './metricsTimelineBundleCache.js'
+import { isIpv6ProbeUrl } from './proxyMonitoring.js'
 import type { MetricsStorage } from './storage.js'
 import type { HelperHealth, ProbeSample } from './types.js'
 
@@ -15,6 +16,7 @@ type MetricsServerOptions = {
   metricsCache?: MetricsAggregationCache
   timelineBundleCache?: MetricsTimelineBundleCache
   updates?: MetricsUpdateHub
+  canStoreMetrics?: (nodeName: string) => boolean
   now?: () => number
 }
 
@@ -199,27 +201,46 @@ export const createMetricsServer = (options: MetricsServerOptions) =>
     }
 
     const url = new URL(request.url ?? '/', 'http://localhost')
+    const canStoreMetrics = options.canStoreMetrics ?? (() => true)
 
     if (request.method === 'POST' && url.pathname === '/api/metrics/samples') {
       try {
         const samples = extractPostedSamples(await readJsonBody(request))
         let accepted = 0
+        let rejected = 0
+        const nodeNames = new Set<string>()
 
         for (const sample of samples) {
-          if (options.storage.insertProbeSample(sample)) {
-            accepted += 1
+          if (!canStoreMetrics(sample.nodeName) || isIpv6ProbeUrl(sample.testUrl)) {
+            rejected += 1
+            continue
           }
+          if (options.storage.insertProbeSample(sample)) accepted += 1
+          nodeNames.add(sample.nodeName)
         }
 
         if (accepted > 0) {
-          void options.detailsCache?.markDirty()
-          void options.timelineBundleCache?.markDirty()
+          void options.detailsCache?.markDirty(nodeNames)
+          void options.timelineBundleCache?.markDirty(nodeNames)
           options.metricsCache?.markDirty()
         }
 
+        const nowMs = options.now?.() ?? Date.now()
+        const window = url.searchParams.get('window')
+        const windowSeconds = parseWindowSeconds(window, options.defaultWindowSeconds)
+        const nodes =
+          window &&
+          Object.fromEntries(
+            [...nodeNames].flatMap((name) => {
+              const metrics = options.storage.getSingleNodeMetrics(name, windowSeconds, nowMs)
+              return metrics ? [[name, metrics]] : []
+            }),
+          )
         sendJson(response, {
           accepted,
           received: samples.length,
+          rejected,
+          ...(nodes ? { nodes, generatedAt: new Date(nowMs).toISOString(), windowSeconds } : {}),
         })
       } catch (error) {
         sendStatus(response, 400, {
@@ -270,6 +291,13 @@ export const createMetricsServer = (options: MetricsServerOptions) =>
         'X-Accel-Buffering': 'no',
       })
       options.updates.subscribe(response)
+      return
+    }
+
+    // Apply the current topology to persisted rows and snapshots created before discovery.
+    const queriedNode = url.searchParams.get('node')?.trim()
+    if (url.pathname.startsWith('/api/metrics/') && queriedNode && !canStoreMetrics(queriedNode)) {
+      sendStatus(response, 404, { error: 'metrics_node_excluded' })
       return
     }
 
@@ -344,7 +372,7 @@ export const createMetricsServer = (options: MetricsServerOptions) =>
 
       const limit = parseLimit(url.searchParams.get('limit'), 30)
 
-      if (options.detailsCache) {
+      if (options.detailsCache && url.searchParams.get('fresh') !== '1') {
         try {
           const details = await options.detailsCache.get(
             {
@@ -458,31 +486,25 @@ export const createMetricsServer = (options: MetricsServerOptions) =>
     if (url.pathname === '/api/metrics/nodes') {
       const metricsSnapshot = options.metricsCache?.get(windowSeconds, nowMs)
 
-      if (options.metricsCache && !metricsSnapshot) {
-        sendJson(response, {
-          cached: false,
-          fallback: true,
-          generatedAt: new Date(nowMs).toISOString(),
-          nodes: options.storage.getNodeMetrics(windowSeconds, nowMs),
-          windowSeconds,
-        })
-        return
-      }
-
-      sendJson(
-        response,
-        metricsSnapshot ?? {
+      const nodes = metricsSnapshot?.nodes ?? options.storage.getNodeMetrics(windowSeconds, nowMs)
+      sendJson(response, {
+        ...(metricsSnapshot ?? {
           windowSeconds,
           generatedAt: new Date(nowMs).toISOString(),
-          nodes: options.storage.getNodeMetrics(windowSeconds, nowMs),
-        },
-      )
+          ...(options.metricsCache ? { cached: false, fallback: true } : {}),
+        }),
+        nodes: Object.fromEntries(Object.entries(nodes).filter(([name]) => canStoreMetrics(name))),
+      })
       return
     }
 
     if (url.pathname.startsWith('/api/metrics/nodes/')) {
       const encodedName = url.pathname.slice('/api/metrics/nodes/'.length)
       const nodeName = decodeURIComponent(encodedName)
+      if (!canStoreMetrics(nodeName)) {
+        sendStatus(response, 404, { error: 'metrics_node_excluded' })
+        return
+      }
       const metricsSnapshot = options.metricsCache?.get(windowSeconds, nowMs)
 
       sendJson(response, {

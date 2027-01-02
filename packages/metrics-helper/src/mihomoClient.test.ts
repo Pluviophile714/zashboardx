@@ -10,6 +10,81 @@ const jsonResponse = (body: unknown, status = 200) =>
     },
   })
 
+test('filters IPv6-only timestamps and keeps normal buckets and genuine automatic Smart failures', async () => {
+  const normalUrl = 'https://www.gstatic.com/generate_204'
+  const alternateUrl = 'https://checks.example/204'
+  const ipv6Url = 'https://edge-ipv6.example/204'
+  const ipv6 = { time: '2027-01-02T13:32:08.302Z', delay: 0 }
+  const normal = { time: '2027-01-02T13:32:09.262Z', delay: 185 }
+  const failure = { time: '2027-01-02T13:33:00.000Z', delay: 0 }
+  const alternate = { ...ipv6, delay: 123 }
+  const extra = {
+    [ipv6Url]: { history: [{ ...ipv6, time: '2027-01-02T05:32:08.302-08:00' }] },
+    [normalUrl]: { history: [normal] },
+  }
+  const client = new MihomoClient({
+    baseUrl: 'http://mihomo.example',
+    secret: '',
+    fetchImpl: async (input) =>
+      String(input).endsWith('/providers/proxies')
+        ? jsonResponse({})
+        : jsonResponse({
+            proxies: {
+              Google: { type: 'Selector', now: 'Aggregate', all: ['Aggregate'] },
+              Aggregate: {
+                type: 'Smart',
+                now: 'Smart - Select',
+                all: ['Leaf'],
+                history: [ipv6, normal],
+                extra,
+              },
+              Failover: { type: 'FallBack', all: ['Expired', 'Healthy'] },
+              Expired: {
+                type: 'Smart',
+                all: ['Leaf'],
+                history: [ipv6, failure],
+                extra: { [ipv6Url]: extra[ipv6Url] },
+              },
+              Healthy: { type: 'Smart', all: ['Leaf'], history: [normal] },
+              Leaf: { type: 'Trojan', history: [ipv6, normal, failure], extra },
+              Alternate: {
+                type: 'Trojan',
+                history: [ipv6, normal],
+                extra: { ...extra, [alternateUrl]: { history: [alternate] } },
+              },
+            },
+          }),
+  })
+  const nodes = new Map(
+    (await client.discoverProxyNodes(normalUrl)).map((node) => [node.name, node]),
+  )
+  assert.equal(nodes.has('Aggregate'), false)
+  assert.equal(client.canStoreMetrics('Aggregate'), false)
+  assert.equal(client.canStoreMetrics('Google'), false)
+  assert.equal(client.canStoreMetrics('Expired'), true)
+  assert.equal(nodes.get('Expired')?.probeable, false)
+  assert.equal(nodes.get('Healthy')?.probeable, false)
+  const probeResults = (name: string) =>
+    nodes
+      .get(name)
+      ?.historySamples?.map(({ testUrl, timestamp, delay, errorType }) => [
+        testUrl,
+        timestamp,
+        delay,
+        errorType,
+      ])
+  assert.deepEqual(probeResults('Leaf'), [
+    [normalUrl, normal.time, 185, undefined],
+    [normalUrl, failure.time, null, 'history_failed'],
+  ])
+  assert.deepEqual(probeResults('Alternate'), [
+    [alternateUrl, alternate.time, 123, undefined],
+    [normalUrl, normal.time, 185, undefined],
+  ])
+  assert.deepEqual(probeResults('Expired'), [[normalUrl, failure.time, null, 'history_failed']])
+  assert.deepEqual(probeResults('Healthy'), [[normalUrl, normal.time, 185, undefined]])
+})
+
 test('discovers leaf proxy nodes from mihomo proxy groups', async () => {
   const requested: { url: string; authorization: string | null }[] = []
   const fetchMock: typeof fetch = async (input, init) => {
@@ -336,6 +411,7 @@ test('keeps one group sample per concurrent smart test round', async () => {
   const fetchMock: typeof fetch = async () =>
     jsonResponse({
       proxies: {
+        Parent: { type: 'url-test', all: ['Smart'], now: 'Smart' },
         Smart: {
           name: 'Smart',
           type: 'Smart',

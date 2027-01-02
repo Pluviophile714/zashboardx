@@ -7,6 +7,7 @@ import {
   fetchProxyMetricsTimelineAPI,
   fetchProxyMetricsTimelineBundleAPI,
   openProxyMetricsEvents,
+  postProxyMetricsSamplesAPI,
   type ProxyMetricsBucketSamplesResponse,
   type ProxyMetricsDetailsResponse,
   type ProxyMetricsEventSourceConstructor,
@@ -32,6 +33,8 @@ const SHARED_RAW_SAMPLES_WINDOW = '1h'
 const SHARED_RAW_SAMPLES_WINDOW_SECONDS = 60 * 60
 
 let lastFetchTime = 0
+let lastSummarySnapshotMs = 0
+const manualSummaryVersions = new Map<string, number>()
 let pendingRefresh: Promise<void> | undefined
 let refreshAfterPending = false
 const proxyMetricsSamplesFetchTimeMap = new Map<string, number>()
@@ -98,60 +101,65 @@ export const refreshProxyMetrics = async (options: { force?: boolean } = {}) => 
       return
     }
 
-    proxyMetricsMap.value = response.nodes
-    const recentSampleUpdates = reconcileMetricsNodeRecentSamples(
-      proxyMetricsSamplesMap.value,
-      response.nodes,
-      (nodeName) =>
-        getProxyMetricsSamplesCacheKey(
-          nodeName,
-          SHARED_RAW_SAMPLES_WINDOW,
-          SHARED_RAW_SAMPLES_LIMIT,
-        ),
-      {
-        limit: SHARED_RAW_SAMPLES_LIMIT,
-        snapshotAt: response.generatedAt,
-        windowSeconds: SHARED_RAW_SAMPLES_WINDOW_SECONDS,
-      },
-    )
-
-    if (Object.keys(recentSampleUpdates).length) {
-      const nextSamplesMap = { ...proxyMetricsSamplesMap.value }
-      const nextUpdatesMap = { ...proxyMetricsSamplesUpdateMap.value }
-      const updatedAt = Date.now()
-
-      for (const [key, update] of Object.entries(recentSampleUpdates)) {
-        nextSamplesMap[key] = update.samples
-        nextUpdatesMap[key] = update.kind
-        proxyMetricsSamplesFetchTimeMap.set(key, updatedAt)
-      }
-
-      proxyMetricsSamplesMap.value = nextSamplesMap
-      proxyMetricsSamplesUpdateMap.value = nextUpdatesMap
-      proxyMetricsSamplesSnapshotMap.value = {
-        ...proxyMetricsSamplesSnapshotMap.value,
-        ...Object.fromEntries(
-          Object.keys(recentSampleUpdates).map((key) => [key, response.generatedAt]),
-        ),
+    const snapshotMs = Date.parse(response.generatedAt)
+    if (snapshotMs < lastSummarySnapshotMs) return
+    lastSummarySnapshotMs = Number.isFinite(snapshotMs) ? snapshotMs : Date.now()
+    for (const [name, writtenAt] of manualSummaryVersions) {
+      if (writtenAt > snapshotMs) {
+        response.nodes[name] = proxyMetricsMap.value[name]
+      } else {
+        manualSummaryVersions.delete(name)
       }
     }
+    proxyMetricsMap.value = response.nodes
+    applyRecentMetricsSamples(response.nodes, response.generatedAt)
 
     proxyMetricsAvailable.value = true
     proxyMetricsRequestFailed.value = false
     proxyMetricsFallback.value = response.fallback === true
-    proxyMetricsUpdatedAt.value = Date.parse(response.generatedAt) || Date.now()
+    proxyMetricsUpdatedAt.value = Math.max(proxyMetricsUpdatedAt.value, lastSummarySnapshotMs)
   })().finally(() => {
     pendingRefresh = undefined
 
     if (!refreshAfterPending) return
 
     refreshAfterPending = false
-    if (proxyMetricsLastEventAt.value > proxyMetricsUpdatedAt.value) {
+    if (proxyMetricsLastEventAt.value > lastSummarySnapshotMs) {
       queueMicrotask(() => void refreshProxyMetrics({ force: true }))
     }
   })
 
   return pendingRefresh
+}
+
+const applyRecentMetricsSamples = (nodes: Record<string, ProxyMetricsNode>, snapshotAt: string) => {
+  const updates = reconcileMetricsNodeRecentSamples(
+    proxyMetricsSamplesMap.value,
+    nodes,
+    (name) =>
+      getProxyMetricsSamplesCacheKey(name, SHARED_RAW_SAMPLES_WINDOW, SHARED_RAW_SAMPLES_LIMIT),
+    {
+      limit: SHARED_RAW_SAMPLES_LIMIT,
+      snapshotAt,
+      windowSeconds: SHARED_RAW_SAMPLES_WINDOW_SECONDS,
+    },
+  )
+  if (!Object.keys(updates).length) return
+
+  const samples = { ...proxyMetricsSamplesMap.value }
+  const kinds = { ...proxyMetricsSamplesUpdateMap.value }
+  const snapshots = { ...proxyMetricsSamplesSnapshotMap.value }
+  const now = Date.now()
+  for (const [key, update] of Object.entries(updates)) {
+    samples[key] = update.samples
+    kinds[key] = update.kind
+    snapshots[key] =
+      Date.parse(snapshots[key] ?? '') > Date.parse(snapshotAt) ? snapshots[key] : snapshotAt
+    proxyMetricsSamplesFetchTimeMap.set(key, now)
+  }
+  proxyMetricsSamplesMap.value = samples
+  proxyMetricsSamplesUpdateMap.value = kinds
+  proxyMetricsSamplesSnapshotMap.value = snapshots
 }
 
 export const startProxyMetricsLiveUpdates = (
@@ -173,7 +181,7 @@ export const startProxyMetricsLiveUpdates = (
 
       proxyMetricsLastEventAt.value = eventAt
 
-      if (eventAt <= proxyMetricsUpdatedAt.value) {
+      if (eventAt <= lastSummarySnapshotMs) {
         return
       }
 
@@ -336,6 +344,7 @@ export const refreshProxyMetricsDetails = async (
   nodeName: string,
   options: {
     force?: boolean
+    fresh?: boolean
     limit?: number
     snapshotAt?: string
     window?: ProxyMetricsTimelineWindow
@@ -372,6 +381,8 @@ export const refreshProxyMetricsDetails = async (
       metricsWindow,
       limit,
       requestedSnapshotAt,
+      undefined,
+      options.fresh,
     )
 
     if (!response || response.snapshotAt !== response.timeline.snapshotAt) {
@@ -657,16 +668,67 @@ export const refreshProxyMetricsBucketSamples = async (
   return request
 }
 
-export const invalidateProxyMetricsTimeline = (nodeName: string) => {
-  if (!nodeName) {
-    return
-  }
-
-  for (const key of proxyMetricsTimelineFetchTimeMap.keys()) {
-    if (key.endsWith(`\n${nodeName}`)) {
-      proxyMetricsTimelineFetchTimeMap.delete(key)
+const invalidateNodeMetrics = (nodeName: string) => {
+  for (const cache of [
+    proxyMetricsTimelineFetchTimeMap,
+    proxyMetricsDetailsFetchTimeMap,
+    proxyMetricsSamplesFetchTimeMap,
+    proxyMetricsBucketSamplesFetchTimeMap,
+  ]) {
+    for (const key of cache.keys()) {
+      if (key.endsWith(`\n${nodeName}`)) cache.delete(key)
     }
   }
 
   proxyMetricsTimelineBundleFetchTimeMap.delete(nodeName)
+}
+
+export const saveProxyMetricsProbeSamples = async (samples: ProxyMetricsSample[]) => {
+  for (let offset = 0; offset < samples.length; offset += 1000) {
+    const snapshot = await postProxyMetricsSamplesAPI(samples.slice(offset, offset + 1000))
+    if (!snapshot) return
+
+    const writtenAt = Date.parse(snapshot.generatedAt)
+    const affected = Object.keys(snapshot.nodes)
+    const currentNodes = Object.fromEntries(
+      Object.entries(snapshot.nodes).filter(
+        ([name]) =>
+          writtenAt >= Math.max(lastSummarySnapshotMs, manualSummaryVersions.get(name) ?? 0),
+      ),
+    )
+    for (const name of Object.keys(currentNodes)) manualSummaryVersions.set(name, writtenAt)
+    proxyMetricsMap.value = { ...proxyMetricsMap.value, ...currentNodes }
+    proxyMetricsAvailable.value = true
+    for (const name of affected) invalidateNodeMetrics(name)
+    applyRecentMetricsSamples(currentNodes, snapshot.generatedAt)
+
+    await Promise.all(
+      affected.flatMap((name) =>
+        (['1h', '6h', '24h', '7d'] as const).map(async (window) => {
+          const key = getProxyMetricsTimelineCacheKey(name, window)
+          const pendingBundle = pendingTimelineBundleRefreshMap.get(name)
+          const pendingDetails = pendingDetailsRefreshMap.get(key)
+          const pendingTimeline = pendingTimelineRefreshMap.get(key)
+          const refreshDetails = proxyMetricsDetailsMap.value[key] || pendingDetails
+          const refreshTimeline =
+            proxyMetricsTimelineMap.value[key] ||
+            pendingTimeline ||
+            (pendingBundle && (window === '6h' || window === '24h'))
+          if (!refreshDetails && !refreshTimeline) return
+          await Promise.all([pendingBundle, pendingTimeline, pendingDetails])
+          if (refreshDetails) {
+            await refreshProxyMetricsDetails(name, {
+              force: true,
+              fresh: true,
+              window,
+              limit: window === '1h' ? SHARED_RAW_SAMPLES_LIMIT : 30,
+            })
+          } else {
+            await refreshProxyMetricsTimeline(name, { force: true, window })
+          }
+        }),
+      ),
+    )
+    proxyMetricsUpdatedAt.value = Math.max(proxyMetricsUpdatedAt.value, writtenAt)
+  }
 }

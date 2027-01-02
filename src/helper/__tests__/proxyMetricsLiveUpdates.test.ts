@@ -165,7 +165,15 @@ test('refreshes the shared metrics snapshot only for newer live events', async (
     window: globalThis,
   })
 
-  proxyMetricsUpdatedAt.value = Date.parse('2026-08-11T02:00:00.000Z')
+  const respond = globalThis.fetch
+  globalThis.fetch = async () =>
+    Response.json({
+      generatedAt: '2026-08-11T02:00:00.000Z',
+      nodes: {},
+      windowSeconds: 86_400,
+    })
+  await refreshProxyMetrics({ force: true })
+  globalThis.fetch = respond
   proxyMetricsLiveConnected.value = false
   const stop = startProxyMetricsLiveUpdates({ EventSourceConstructor: FakeEventSource })
   const source = FakeEventSource.latest!
@@ -202,9 +210,9 @@ test('queues one catch-up refresh when a newer event arrives during an older sna
   const originalWindow = globalThis.window
   const originalUpdatedAt = proxyMetricsUpdatedAt.value
   const originalEventAt = proxyMetricsLastEventAt.value
-  const oldSnapshotAt = '2026-08-11T02:01:00.000Z'
-  const intermediateSnapshotAt = '2026-08-11T02:02:00.000Z'
-  const newSnapshotAt = '2026-08-11T02:03:00.000Z'
+  const oldSnapshotAt = '2026-08-11T03:01:00.000Z'
+  const intermediateSnapshotAt = '2026-08-11T03:02:00.000Z'
+  const newSnapshotAt = '2026-08-11T03:03:00.000Z'
   let fetchCount = 0
   let resolveOldSnapshot: ((response: Response) => void) | undefined
 
